@@ -14,6 +14,9 @@ use lumen_core::library::filter::{
 };
 use lumen_core::library::meta::{ColorLabel, ImageFlag, ImageMeta};
 use lumen_core::library::query::{QueryRow, compare, matches};
+use lumen_core::library::sharpness::{
+    SHARPNESS_VERDICT_VERSION, SharpnessFilter, SharpnessRecord, SharpnessVerdict, sharpness_state,
+};
 use lumen_core::util::natural::natural_key;
 use rusqlite::{Connection, params};
 
@@ -89,6 +92,11 @@ struct TestRow {
     meta: ImageMeta,
     missing: bool,
     import: Option<ImportId>,
+    size: u64,
+    mtime_ns: i64,
+    content_sha256: Option<[u8; 32]>,
+    /// N11: gespeichertes Schaerfe-Urteil (`sharp_*`).
+    sharp: Option<SharpnessRecord>,
 }
 
 impl TestRow {
@@ -100,6 +108,10 @@ impl TestRow {
             meta: ImageMeta::default(),
             missing: false,
             import: None,
+            size: 1000,
+            mtime_ns: 0,
+            content_sha256: None,
+            sharp: None,
         }
     }
 }
@@ -112,8 +124,10 @@ fn insert_test_rows(conn: &Connection, rows: &[TestRow]) -> Vec<ImageId> {
         let mut st = tx
             .prepare(
                 "INSERT INTO images (folder_id, file_name, name_key, size, mtime_ns, sort_time,
-                   rating, color_label, flag, missing, imported_at, import_id)
-                 VALUES (?1, ?2, ?3, 1000, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                   rating, color_label, flag, missing, imported_at, import_id, content_sha256,
+                   sharp_verdict, sharp_version, sharp_size, sharp_mtime_ns, sharp_sha256, sharp_at)
+                 VALUES (?1, ?2, ?3, ?11, ?12, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?13,
+                   ?14, ?15, ?16, ?17, ?18, ?19)",
             )
             .unwrap();
         for r in rows {
@@ -128,6 +142,15 @@ fn insert_test_rows(conn: &Connection, rows: &[TestRow]) -> Vec<ImageId> {
                 r.missing,
                 T0,
                 r.import.map(|i| i.0),
+                i64::try_from(r.size).unwrap(),
+                r.mtime_ns,
+                r.content_sha256.map(|h| h.to_vec()),
+                r.sharp.map(|x| x.verdict.wire_name()),
+                r.sharp.map(|x| x.version),
+                r.sharp.map(|x| i64::try_from(x.size).unwrap()),
+                r.sharp.map(|x| x.mtime_ns),
+                r.sharp.and_then(|x| x.sha256).map(|h| h.to_vec()),
+                r.sharp.map(|_| T0),
             ])
             .unwrap();
             ids.push(ImageId(tx.last_insert_rowid()));
@@ -281,6 +304,10 @@ fn sql_gleich_referenz() {
             },
             missing: rng.below(10) == 0,
             import,
+            size: 1000 + rng.below(2) as u64,
+            mtime_ns: rng.below(2) as i64,
+            content_sha256: hash(&mut rng),
+            sharp: schaerfe(&mut rng),
         });
     }
     let row_ids = insert_test_rows(&conn, &rows);
@@ -304,6 +331,7 @@ fn sql_gleich_referenz() {
                 .collect(),
             flag: FlagFilter::ALL[rng.below(4)],
             sort: ImageSort::ALL[rng.below(4)],
+            sharpness: SharpnessFilter::ALL[rng.below(4)],
         };
         let query = q(source, filter.clone());
 
@@ -316,6 +344,7 @@ fn sql_gleich_referenz() {
                 meta: r.meta,
                 sort_time: r.sort_time,
                 name_key: natural_key(&r.name),
+                sharpness: sharpness_state(r.sharp.as_ref(), r.size, r.mtime_ns, r.content_sha256),
             })
             .collect();
         let source_total = erwartet.len();
@@ -329,6 +358,84 @@ fn sql_gleich_referenz() {
         assert_eq!(filtered, erwartet.len(), "Anfrage {n}: {query:?}");
         assert_eq!(source_n, source_total, "Anfrage {n}: {query:?}");
     }
+    // Jeder Schaerfe-Filter kommt vor.
+    for sf in SharpnessFilter::ALL {
+        let filter = LibraryFilter {
+            sharpness: sf,
+            ..alle()
+        };
+        let mut erwartet: Vec<i64> = rows
+            .iter()
+            .zip(&row_ids)
+            .filter(|(r, id)| {
+                let row = QueryRow {
+                    id: id.0,
+                    meta: r.meta,
+                    sort_time: r.sort_time,
+                    name_key: natural_key(&r.name),
+                    sharpness: sharpness_state(
+                        r.sharp.as_ref(),
+                        r.size,
+                        r.mtime_ns,
+                        r.content_sha256,
+                    ),
+                };
+                matches(&row, &filter)
+            })
+            .map(|(_, id)| id.0)
+            .collect();
+        erwartet.sort();
+        let mut got = ids(&conn, &q(Source::All, filter));
+        got.sort();
+        assert!(
+            !erwartet.is_empty(),
+            "{sf:?}: Testdaten decken den Zustand nicht ab"
+        );
+        assert_eq!(got, erwartet, "{sf:?}");
+    }
+    // Zeilen tragen denselben Zustand wie die Referenz.
+    let online: HashSet<VolumeId> = [va, vb].into_iter().collect();
+    let zeilen = fetch_rows(&conn, &row_ids, &online).unwrap();
+    assert_eq!(zeilen.len(), rows.len());
+    for (z, r) in zeilen.iter().zip(&rows) {
+        assert_eq!(
+            z.sharpness,
+            sharpness_state(r.sharp.as_ref(), r.size, r.mtime_ns, r.content_sha256),
+            "{}",
+            z.file_name
+        );
+    }
+}
+
+/// Inhalts-Hash: oft keiner, sonst einer von zwei Werten.
+fn hash(rng: &mut Rng) -> Option<[u8; 32]> {
+    match rng.below(3) {
+        0 => None,
+        i => Some([i as u8; 32]),
+    }
+}
+
+/// Zufaelliges Urteil, auch veraltete Version, andere Groesse/mtime und
+/// anderer Hash (Gueltigkeit laut Spec und Preflight F12).
+fn schaerfe(rng: &mut Rng) -> Option<SharpnessRecord> {
+    if rng.below(4) == 0 {
+        return None;
+    }
+    Some(SharpnessRecord {
+        verdict: [
+            SharpnessVerdict::Sharp,
+            SharpnessVerdict::Unsharp,
+            SharpnessVerdict::Unknown,
+        ][rng.below(3)],
+        version: if rng.below(6) == 0 {
+            SHARPNESS_VERDICT_VERSION + 1
+        } else {
+            SHARPNESS_VERDICT_VERSION
+        },
+        size: 1000 + rng.below(2) as u64,
+        mtime_ns: rng.below(2) as i64,
+        sha256: hash(rng),
+    })
 }
 
 #[test]

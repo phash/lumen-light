@@ -125,6 +125,12 @@ pub fn restart_env_with(n: u32, now_ms: u64, v: RestartView) -> Vec<(String, Str
     env
 }
 
+/// Umgebung des neuen Prozesses nach „Lumen-Ordner verschieben …“ (N11):
+/// nur die Bibliothek als Ansicht, kein Neustart-Zaehler (kein Grafikfehler).
+pub fn move_restart_env() -> Vec<(String, String)> {
+    vec![(ENV_RESTART_VIEW.to_owned(), "library".to_owned())]
+}
+
 /// Werte aus der Umgebung beim Start (`main.rs`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StartEnv {
@@ -151,13 +157,16 @@ impl StartEnv {
     }
 }
 
-/// Startet `current_exe()` mit den Argumenten und der Umgebung neu; der
-/// neue Prozess laeuft unabhaengig weiter.
+/// Startet `restart_exe()` (`$APPIMAGE` bzw. `current_exe()`) mit den
+/// Argumenten und der Umgebung neu; der neue Prozess laeuft unabhaengig
+/// weiter.
 pub struct ProcessSpawner;
 
 /// Befehl fuer den Neustart. Der Kontext eines frueheren Neustarts
-/// (`LUMEN_RESTART_IMAGE_ID`/`LUMEN_RESTART_VIEW`) wird nie vererbt: nur
-/// was `env` traegt, gilt (Review r2 APPEDITOR-2).
+/// (`LUMEN_RESTART_IMAGE_ID`/`LUMEN_RESTART_VIEW`, seit N11 auch
+/// `LUMEN_RESTARTS`/`LUMEN_RESTART_AT`) wird nie vererbt: nur was `env`
+/// traegt, gilt (Review r2 APPEDITOR-2; der Neustart nach dem Verschieben
+/// zaehlt nicht als Grafikfehler-Neustart).
 pub fn restart_command(
     exe: &std::path::Path,
     args: &[OsString],
@@ -165,17 +174,35 @@ pub fn restart_command(
 ) -> Command {
     let mut c = Command::new(exe);
     c.args(args)
+        .env_remove(ENV_RESTARTS)
+        .env_remove(ENV_RESTART_AT)
         .env_remove(ENV_RESTART_IMAGE_ID)
         .env_remove(ENV_RESTART_VIEW)
         .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     c
 }
 
+/// Vom AppImage-Laufzeitprogramm gesetzt: Pfad der `.AppImage`-Datei.
+pub const ENV_APPIMAGE: &str = "APPIMAGE";
+
+/// Programm fuer den Neustart: im AppImage die `.AppImage`-Datei selbst
+/// (`$APPIMAGE`), denn `current_exe()` liegt im FUSE-Mount `/tmp/.mount_*`,
+/// den die Laufzeit mit dem alten Prozess aushaengt (Final-Review
+/// storage-5); sonst `current_exe()`.
+pub fn restart_exe(
+    appimage: Option<OsString>,
+    current: io::Result<std::path::PathBuf>,
+) -> io::Result<std::path::PathBuf> {
+    match appimage {
+        Some(a) if !a.is_empty() => Ok(std::path::PathBuf::from(a)),
+        _ => current,
+    }
+}
+
 impl RestartSpawner for ProcessSpawner {
     fn spawn(&self, args: &[OsString], env: &[(String, String)]) -> io::Result<()> {
-        restart_command(&std::env::current_exe()?, args, env)
-            .spawn()
-            .map(drop)
+        let exe = restart_exe(std::env::var_os(ENV_APPIMAGE), std::env::current_exe())?;
+        restart_command(&exe, args, env).spawn().map(drop)
     }
 }
 
@@ -460,6 +487,33 @@ mod tests {
         assert!(
             mit.contains(&(ENV_RESTART_VIEW.to_owned(), None)),
             "{mit:?}"
+        );
+    }
+
+    /// N11 Task 5: Neustart nach dem Verschieben nur mit der Bibliothek als
+    /// Ansicht, ein geerbter Neustart-Zaehler gilt nicht.
+    #[test]
+    fn verschieben_neustart_ohne_zaehler() {
+        assert_eq!(
+            move_restart_env(),
+            vec![(ENV_RESTART_VIEW.to_owned(), "library".to_owned())]
+        );
+        let envs: Vec<(String, Option<String>)> =
+            restart_command(std::path::Path::new("lumen"), &[], &move_restart_env())
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|v| v.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect();
+        for k in [ENV_RESTARTS, ENV_RESTART_AT, ENV_RESTART_IMAGE_ID] {
+            assert!(envs.contains(&(k.to_owned(), None)), "{k}: {envs:?}");
+        }
+        assert!(
+            envs.contains(&(ENV_RESTART_VIEW.to_owned(), Some("library".to_owned()))),
+            "{envs:?}"
         );
     }
 

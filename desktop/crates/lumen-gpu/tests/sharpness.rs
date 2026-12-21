@@ -1,15 +1,19 @@
 //! N7 Task 7a: Schaerfemessung `lumen_gpu::sharpness` (CPU) mit
 //! synthetischen Bildern (festes Rauschen per eigenem xorshift) und dem
-//! Korpus (`LUMEN_REQUIRE_FIXTURES`). Kalibrierwerte aus Task 1.
+//! Korpus (`LUMEN_REQUIRE_FIXTURES`). Kalibrierwerte aus Task 1. N11 Task 8:
+//! Urteil, Thread-Deckel und `judge_file`.
 
 use std::path::{Path, PathBuf};
 
-use lumen_gpu::sharpness::{measure, measure_tile};
+use lumen_gpu::sharpness::{
+    SHARP_MIN_BLOCKS, SharpnessVerdict, judge_file, measure, measure_tile, measure_with_threads,
+    verdict, verdict_stats,
+};
 use lumen_gpu::{
     EDGE_MIN, EDGE_RAND, HEAT_NO_STRUCTURE, NOISE_CLASSES, NoiseModel, SOBEL_NOISE_GAIN,
     SharpnessMap, Thresholds, class_of, estimate_noise,
 };
-use lumen_raw::{DecodeMode, Rgb16Image, decode, testutil};
+use lumen_raw::{DecodeMode, DecoderRegistry, Rgb16Image, TaskCx, decode, testutil};
 
 /// Lange Kante des Proxys (Pooling-Ziel wie in der App).
 const PROXY_LONG: u32 = 2560;
@@ -637,4 +641,91 @@ fn jpeg_nur_kanten() {
         a_jpg * 100.0,
         a_raw * 100.0
     );
+}
+
+// ---------------------------------------------------------------- N11 Urteil
+
+/// Schachbrett 0,2/0,6 (linear) mit Feldern `feld` px.
+fn schachbrett(w: u32, h: u32, feld: u32) -> Rgb16Image {
+    grau(w, h, |x, y| {
+        if (x / feld + y / feld).is_multiple_of(2) {
+            0.2
+        } else {
+            0.6
+        }
+    })
+}
+
+#[test]
+fn urteil_harte_kanten_scharf() {
+    let img = schachbrett(640, 480, 32);
+    let m = measure(&img, &modell([0.002; NOISE_CLASSES], 640), 640);
+    let s = verdict_stats(&m.heat, m.heat_grid);
+    assert!(s.structured > 0);
+    assert!(
+        s.largest_cluster >= SHARP_MIN_BLOCKS,
+        "groesster Bereich {}",
+        s.largest_cluster
+    );
+    assert_eq!(verdict(&m), SharpnessVerdict::Sharp);
+}
+
+#[test]
+fn urteil_flaeche_nicht_beurteilbar() {
+    let img = grau(1024, 512, |x, _| 0.05 + 0.85 * x as f32 / 1023.0);
+    let m = measure(&img, &modell([0.002; NOISE_CLASSES], 1024), 1024);
+    assert_eq!(verdict(&m), SharpnessVerdict::Unknown);
+}
+
+#[test]
+fn thread_deckel_gleiches_ergebnis() {
+    let mut rng = Rng::new(0x5ca1);
+    let basis = schachbrett(700, 650, 24);
+    let img = rauschen_dazu(&basis, &[0.004; NOISE_CLASSES], rng.next_u64());
+    let noise = modell([0.004; NOISE_CLASSES], 700);
+    let voll = measure(&img, &noise, 233);
+    for n in [1usize, 2, 3, 64] {
+        assert!(
+            measure_with_threads(&img, &noise, 233, n) == voll,
+            "{n} Threads: anders als measure"
+        );
+    }
+    // 0 gilt als 1.
+    assert!(measure_with_threads(&img, &noise, 233, 0) == voll);
+}
+
+#[test]
+fn judge_file_fehlende_datei_ist_fehler() {
+    let registry = DecoderRegistry::with_builtin();
+    let pfad = std::env::temp_dir().join(format!(
+        "lumen-judge-fehlt-{}/gibt-es-nicht.NEF",
+        std::process::id()
+    ));
+    let r = judge_file(&registry, &pfad, &TaskCx::default(), 2);
+    assert!(r.is_err(), "fehlende Datei: {r:?}");
+}
+
+#[test]
+fn judge_file_jpeg() {
+    let dir = std::env::temp_dir().join(format!("lumen-judge-jpeg-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("Temp-Ordner");
+    let pfad = dir.join("schachbrett.jpg");
+    let bild = image::RgbImage::from_fn(640, 480, |x, y| {
+        let v = if (x / 32 + y / 32).is_multiple_of(2) {
+            40
+        } else {
+            220
+        };
+        image::Rgb([v, v, v])
+    });
+    bild.save_with_format(&pfad, image::ImageFormat::Jpeg)
+        .expect("JPEG schreiben");
+    let registry = DecoderRegistry::with_builtin();
+    let r = judge_file(&registry, &pfad, &TaskCx::default(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+    let j = r.expect("JPEG messbar");
+    eprintln!("judge_file JPEG: {j:?}");
+    assert_eq!(j.verdict, SharpnessVerdict::Sharp);
+    assert!(j.stats.largest_cluster >= SHARP_MIN_BLOCKS);
+    assert!(j.decode_ms >= 0.0 && j.noise_ms >= 0.0 && j.measure_ms >= 0.0);
 }

@@ -54,6 +54,16 @@ desktop_ci() {
         (cd "$ROOT/desktop" && LUMEN_REQUIRE_FIXTURES=1 cargo run --release -p lumen-bench -- \
             --gate testbox --retry-red-frames --runs 5 \
             ../tests-fixtures/raw-samples/Nikon_Z6III_lossless.NEF) || return 1
+        # N11 (Task 14): Schaerfe-Lauf je Bild (judge_file: Decode, Rauschmodell, Messung, Urteil)
+        # nach den Lupen-Gates, nur BERICHT sharp_batch_ms_p50/p95 + vmhwm_mb (Ziel < 850 MB),
+        # nie rot wegen eines Grenzwerts; fehlt die Messung (Exit != 0), ist das Gate rot.
+        local sharp_json
+        sharp_json="$(mktemp "${TMPDIR:-/tmp}/lumen-sharp-batch.XXXXXXXX.json")" || return 1
+        (cd "$ROOT/desktop" && cargo run --release -p lumen-bench -- sharp-batch \
+            ../tests-fixtures/raw-samples/Nikon_Z6III_lossless.NEF --runs 5 --out "$sharp_json")
+        local sharp_rc=$?
+        rm -f "$sharp_json"
+        [ "$sharp_rc" -eq 0 ] || return 1
         # Katalog-Gates G1-G10 (N6 Task 21), --quick: G5 mit 1 000 Bildern; Bench-Daten
         # unter ~/work/lumen-bench-data (idempotent, nie tmpfs), lumen-bench startet das
         # Release-Binary lumen je App-Phase (LUMEN_DIAG=library, ohne Fenster).
@@ -168,6 +178,8 @@ ops_ci() {
     bash "$ROOT/deployment/tests/run.sh" || return 1
     # N10: Release-Skripte (ohne Docker/Netz; release-common-test ueberspringt Lizenzteile ohne cargo-about)
     bash "$ROOT/desktop/scripts/release-common-test.sh" || return 1
+    # N11: Windows-Installer (Regeln + Probe-Kompilat mit makensis -WX)
+    bash "$ROOT/desktop/scripts/nsis-test.sh" || return 1
     bash "$ROOT/desktop/scripts/release-test.sh"
 }
 

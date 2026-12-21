@@ -426,6 +426,63 @@ fn export_ordner_nie_im_katalog() {
     cat.shutdown();
 }
 
+/// Final-Review storage-1: liegt der Lumen-Ordner (Daten + Cache) in einer
+/// importierten Wurzel, kommen seine Dateien (Vorschaubilder `*.jpg`,
+/// Ausweich-Begleitdateien) weder per Import noch per Watcher noch per
+/// Abgleich in den Katalog.
+#[test]
+fn lumen_ordner_nie_im_katalog() {
+    let t = TempDir::new("w-lumen-ordner");
+    let p = t.paths();
+    let root = kanonisch(&t.0);
+    datei(&root.join("fotos/A.JPG"), &jpeg());
+    // Vor dem Import: Dateien, die wie Fotos aussehen, im Lumen-Ordner.
+    datei(&p.data_dir.join("sidecars/x.jpg"), &jpeg_variante(1));
+    datei(
+        &p.cache_dir.join("thumbs/ab/cd/1-s-1600.jpg"),
+        &jpeg_variante(2),
+    );
+    let (cat, _f, mut rest) = katalog(&t, vec![]);
+    importiere(&cat, &mut rest, &root);
+    assert_eq!(anzahl(&p), 1, "{:?}", namen_zustand(&p));
+    warte_ueberwacht(&cat, &mut rest, &root);
+    // Watcher: neue Dateien im Lumen-Ordner zaehlen nicht, die Kontrolle schon.
+    datei(
+        &p.cache_dir.join("thumbs/ef/01/2-s-1600.jpg"),
+        &jpeg_variante(3),
+    );
+    datei(&p.data_dir.join("sidecars/y.jpg"), &jpeg_variante(4));
+    datei(&p.data_dir.join("neu/z.jpg"), &jpeg_variante(5));
+    datei(&root.join("fotos/C.JPG"), &jpeg_variante(6));
+    warte_db(&cat, &mut rest, || id_von(&p, "C.JPG").is_some());
+    ruhe(&cat, &mut rest, 1500);
+    assert_eq!(anzahl(&p), 2, "{:?}", namen_zustand(&p));
+    // Abgleich des ganzen Baums ebenso.
+    cat.__watch_enabled(false);
+    warte_db(&cat, &mut rest, || cat.__watched_roots().is_empty());
+    datei(
+        &p.cache_dir.join("thumbs/ff/02/3-s-1600.jpg"),
+        &jpeg_variante(7),
+    );
+    datei(&root.join("fotos/D.JPG"), &jpeg_variante(8));
+    cat.__watch_inject_rescan(root.clone());
+    warte_db(&cat, &mut rest, || id_von(&p, "D.JPG").is_some());
+    ruhe(&cat, &mut rest, 300);
+    assert_eq!(anzahl(&p), 3, "{:?}", namen_zustand(&p));
+    for d in ["data", "cache"] {
+        let n: i64 = wert(
+            &p,
+            &format!(
+                "SELECT count(*) FROM folders WHERE rel_path LIKE '%/{d}' \
+                 OR rel_path LIKE '%/{d}/%' OR rel_path = '{d}'"
+            ),
+        );
+        assert_eq!(n, 0, "Ordner {d} im Katalog");
+    }
+    ohne_fehler(&rest);
+    cat.shutdown();
+}
+
 #[test]
 fn eigene_schreibvorgaenge_ignoriert() {
     let t = TempDir::new("w-eigen");

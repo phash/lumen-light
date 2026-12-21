@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::filter::{ColorLabelFilter, FlagFilter, ImageSort, LibraryFilter};
 use super::meta::{ColorLabel, ImageFlag, ImageMeta};
+use super::sharpness::SharpnessState;
 
 /// Die Felder einer Katalogzeile, die Filter und Sortierung lesen.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -19,6 +20,8 @@ pub struct QueryRow {
     pub sort_time: i64,
     /// `natural_key(file_name)` (A49).
     pub name_key: Vec<u8>,
+    /// N11: `sharpness_state` des gespeicherten Urteils.
+    pub sharpness: SharpnessState,
 }
 
 fn label_passt(label: Option<ColorLabel>, f: ColorLabelFilter) -> bool {
@@ -34,7 +37,8 @@ fn label_passt(label: Option<ColorLabel>, f: ColorLabelFilter) -> bool {
 }
 
 /// Filter untereinander UND: `minRating` nur > 0 (`rating >= min`), Farben
-/// ODER „ohne Label“, Markierung ≠ Alle exakt.
+/// ODER „ohne Label“, Markierung ≠ Alle exakt, Schaerfe ≠ Alle exakt
+/// (`Unknown` passt nur zu Alle).
 pub fn matches(r: &QueryRow, f: &LibraryFilter) -> bool {
     if f.min_rating > 0 && r.meta.rating < f.min_rating {
         return false;
@@ -45,6 +49,9 @@ pub fn matches(r: &QueryRow, f: &LibraryFilter) -> bool {
             .iter()
             .any(|&l| label_passt(r.meta.color_label, l))
     {
+        return false;
+    }
+    if !f.sharpness.matches(r.sharpness) {
         return false;
     }
     match f.flag {

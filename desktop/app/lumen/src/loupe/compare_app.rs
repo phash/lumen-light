@@ -461,8 +461,8 @@ impl<R: Renderer> LumenApp<R> {
     }
 
     /// Zeichnet den Vergleich (nur `ui()`); Aktionen gehen als `LoupeReq` an
-    /// `logic()`.
-    pub(super) fn draw_compare(&mut self, ctx: &egui::Context) {
+    /// `logic()`. Bereich unter Menueleiste und Reitern (N11).
+    pub(super) fn draw_compare(&mut self, ui: &mut egui::Ui) {
         let Some(c) = self.compare.as_ref() else {
             return;
         };
@@ -512,7 +512,7 @@ impl<R: Renderer> LumenApp<R> {
             focus_close: c.focus_close,
             sharpness: self.sharpness,
         };
-        let out = library_compare::show(ctx, &model, &mut self.compare_pickers);
+        let out = library_compare::show(ui, &model, &mut self.compare_pickers);
         if out.pane_px > 0 {
             self.compare_px = out.pane_px;
         }

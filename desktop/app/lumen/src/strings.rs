@@ -412,6 +412,8 @@ ui_strings! {
     DIALOG_TITLE = "Bild öffnen";
     /// Ordnerwahl „Ordner hinzufügen …“ (N6 Task 15).
     DIALOG_FOLDER_TITLE = "Ordner zum Katalog hinzufügen";
+    /// Ordnerwahl „Lumen-Ordner“ (N11: Onboarding, Wiederherstellen).
+    DIALOG_LUMEN_FOLDER_TITLE = "Lumen-Ordner wählen";
     DIALOG_FILTER_IMAGES = "Bilder";
     DIALOG_FILTER_ALL = "Alle Dateien";
 
@@ -450,20 +452,50 @@ ui_strings! {
     ONBOARDING_TITLE = "Willkommen bei Lumen";
     ONBOARDING_PAGE_PREFIX = "Seite ";
     ONBOARDING_PAGE_OF = " von ";
+    // N11: Seite „Lumen-Ordner“ (nur beim ersten Start ohne Katalog).
+    ONBOARDING_P0_HEADING = "Lumen-Ordner";
+    ONBOARDING_P0_HINT = "Hier liegen Katalog und Vorschaubilder. Wählen Sie eine lokale Platte; \
+        Netzlaufwerke und Sync-Ordner (OneDrive, Dropbox) eignen sich nicht.";
+    FOLDER_CHOOSE = "Anderen Ordner wählen …";
+    /// Waehrend `lumen-dir-check` laeuft.
+    FOLDER_CHECKING = "Ordner wird geprüft …";
+    FOLDER_NOT_EMPTY = "Bitte einen leeren Ordner wählen.";
+    FOLDER_ADOPT = "Vorhandenen Lumen-Katalog verwenden?";
+    /// „Weiter“ auf der Ordnerseite, solange die Frage `FOLDER_ADOPT` steht.
+    FOLDER_ADOPT_YES = "Ja, verwenden";
+    FOLDER_REMOVABLE_HINT = "Lumen braucht diese Platte bei jedem Start.";
+    FOLDER_NEW_CATALOG = "Neuen, leeren Katalog anlegen?";
+    FOLDER_NEW_CATALOG_YES = "Anlegen";
+    FOLDER_NEW_CATALOG_NO = "Abbrechen";
+    // Ablehnungen der Ordnerpruefung (Claude-Entscheidung).
+    FOLDER_CARD = "Speicherkarten eignen sich nicht als Lumen-Ordner.";
+    FOLDER_NETWORK = "Netzlaufwerke eignen sich nicht als Lumen-Ordner.";
+    /// Danach der Grund vom Betriebssystem.
+    FOLDER_NOT_WRITABLE = "In diesen Ordner kann Lumen nicht schreiben: ";
+    FOLDER_INSIDE_CURRENT = "Der Ordner liegt im aktuellen Lumen-Ordner.";
+    FOLDER_NEWER_CATALOG = "Der Katalog in diesem Ordner stammt von einer neueren Lumen-Version.";
+    /// Ziel liegt in einem Fotoordner des Katalogs (Final-Review storage-1).
+    FOLDER_INSIDE_PHOTO_ROOT = "Der Ordner liegt in einem Fotoordner des Katalogs. Bitte einen Ordner außerhalb wählen.";
+    /// `settings.toml` nicht lesbar/schreibbar: der Ort waere nach dem
+    /// Neustart vergessen (Final-Review storage-2).
+    FOLDER_SETTINGS_UNWRITABLE = "Lumen kann die Einstellungen nicht speichern und sich den Lumen-Ordner deshalb nicht merken. Bitte prüfen Sie die Datei settings.toml.";
+    /// Pfad ist kein gueltiges UTF-8: `settings.toml` koennte ihn nicht
+    /// speichern (Claude-Entscheidung).
+    FOLDER_NOT_UTF8 = "Diesen Pfad kann Lumen sich nicht merken. Bitte einen Ordner ohne ungewöhnliche Zeichen im Namen wählen.";
     ONBOARDING_P1_HEADING = "Willkommen";
-    ONBOARDING_P1_WHAT = "Lumen entwickelt RAW-Fotos. Deine Originale bleiben unverändert: Bearbeitungen \
+    ONBOARDING_P1_WHAT = "Lumen entwickelt RAW-Fotos. Ihre Originale bleiben unverändert: Bearbeitungen \
         liegen im Katalog und in .lumen-Begleitdateien neben dem Foto.";
     ONBOARDING_P1_CATALOG = "Der Katalog liegt hier:";
     ONBOARDING_P2_HEADING = "Fotos hinzufügen";
-    ONBOARDING_P2_FOLDER_HINT = "Wähle einen Ordner mit Fotos. Lumen liest die Bilder dort, ohne sie zu verschieben.";
+    ONBOARDING_P2_FOLDER_HINT = "Wählen Sie einen Ordner mit Fotos. Lumen liest die Bilder dort, ohne sie zu verschieben.";
     ONBOARDING_ADD_FOLDER = "Ordner hinzufügen …";
     ONBOARDING_P2_CARD_HINT = "Eine Speicherkarte erkennt Lumen automatisch und bietet den Kamera-Import an. \
-        Der Import läuft im Hintergrund weiter, auch wenn du diese Einführung schließt.";
+        Der Import läuft im Hintergrund weiter, auch wenn Sie diese Einführung schließen.";
     ONBOARDING_P3_HEADING = "Neue Versionen";
     ONBOARDING_UPDATE_CHECK = "Beim Start nach neuen Versionen suchen";
     ONBOARDING_P3_PRIVACY = "Dabei ruft Lumen eine Datei von lumen.mr-development.de ab. \
-        Es werden keine Daten über deine Fotos übertragen. Ohne Haken baut Lumen keine Verbindung auf.";
-    ONBOARDING_P3_HELP = "Die Tastenkürzel zeigt die Hilfe (?). Diese Einführung findest du unter Hilfe.";
+        Es werden keine Daten über Ihre Fotos übertragen. Ohne Haken baut Lumen keine Verbindung auf.";
+    ONBOARDING_P3_HELP = "Die Tastenkürzel zeigt die Hilfe (?). Diese Einführung finden Sie unter Hilfe.";
     ONBOARDING_NEXT = "Weiter";
     ONBOARDING_BACK = "Zurück";
     ONBOARDING_SKIP = "Überspringen";
@@ -498,6 +530,50 @@ ui_strings! {
     CATALOG_CORRUPT_HINT = "Bearbeitungen kommen beim erneuten Import aus den .lumen-Dateien zurück.";
     CATALOG_RESTORE_BACKUP = "Letzte Sicherung wiederherstellen";
     CATALOG_RECREATE = "Neuen Katalog anlegen";
+    /// Seite „Lumen-Ordner nicht erreichbar“ (N11), danach der Pfad.
+    CATALOG_MISSING = "Lumen-Ordner nicht erreichbar";
+    CATALOG_MISSING_HINT = "Ist die Platte angeschlossen?";
+    CATALOG_MISSING_RETRY = "Erneut versuchen";
+    CATALOG_MISSING_CHOOSE = "Anderen Ordner wählen …";
+    /// Platzhalter der Bibliothek, bis der Lumen-Ordner feststeht (N11).
+    CATALOG_AWAIT_FOLDER = "Der Katalog wird geöffnet, sobald der Lumen-Ordner feststeht.";
+
+    // ----- Lumen-Ordner verschieben (N11 Task 5) -----
+    MENU_FILE_MOVE_LUMEN_FOLDER = "Lumen-Ordner verschieben …";
+    MOVE_CONFIRM_TITLE = "Lumen-Ordner verschieben?";
+    /// „Katalog und Vorschaubilder (<GB> GB) werden nach <Ziel> kopiert.“
+    MOVE_CONFIRM_PREFIX = "Katalog und Vorschaubilder (";
+    MOVE_CONFIRM_MIDDLE = " GB) werden nach ";
+    MOVE_CONFIRM_SUFFIX = " kopiert.";
+    MOVE_RESTART_HINT = "Lumen startet danach neu.";
+    MOVE_CONFIRM_YES = "Verschieben";
+    MOVE_CONFIRM_NO = "Abbrechen";
+    MOVE_COPYING = "Lumen-Ordner wird kopiert …";
+    MOVE_VERIFYING = "Kopie wird geprüft …";
+    MOVE_CANCEL = "Abbrechen";
+    MOVE_CANCELLING = "Wird abgebrochen …";
+    /// Waehrend `lumen-dir-check` das Ziel des Verschiebens prueft
+    /// (Final-Review cross-1).
+    MOVE_CHECKING = "Ziel wird geprüft …";
+    MOVE_BUSY =
+        "Bitte erst laufende Importe, Exporte, Schärfe-Prüfungen und Speichervorgänge abwarten oder abbrechen.";
+    MOVE_ERROR_TITLE = "Lumen-Ordner nicht verschoben";
+    MOVE_NO_SPACE = "Auf dem Ziel ist nicht genug Platz.";
+    /// Fehler beim Kopieren/Pruefen: dieser Text + Grund.
+    MOVE_FAILED_PREFIX = "Das Verschieben ist fehlgeschlagen, der Lumen-Ordner bleibt am alten Ort. Grund: ";
+    MOVE_CHECKSUM_PREFIX = "Die Kopie stimmt nicht mit dem Original überein: ";
+    MOVE_SETTINGS_FAILED_PREFIX = "Der neue Ort ließ sich nicht in den Einstellungen speichern, der Lumen-Ordner bleibt am alten Ort. Grund: ";
+    MOVE_RESTART_FAILED = "Der Lumen-Ordner ist verschoben. Lumen konnte nicht neu starten und öffnet den Katalog am neuen Ort.";
+    MOVE_CLOSE = "Schließen";
+    MOVE_THREAD_FAILED = "Der Kopiervorgang ist unerwartet beendet worden.";
+    /// „Die alten Katalogdaten liegen noch unter <Pfad> (<GB> GB).“
+    MOVE_OLD_DATA_PREFIX = "Die alten Katalogdaten liegen noch unter ";
+    MOVE_OLD_DATA_MIDDLE = " (";
+    MOVE_OLD_DATA_SUFFIX = " GB).";
+    MOVE_OLD_DATA_DELETE = "Alte Daten löschen";
+    MOVE_OLD_DATA_CLOSE = "Schließen";
+    MOVE_OLD_DATA_DELETING = "Wird gelöscht …";
+    MOVE_OLD_DATA_FAILED_PREFIX = "Die alten Daten ließen sich nicht ganz löschen: ";
 
     // ----- Meta-Steuerung der Bibliothek (N6 Task 13, `MetaControls.tsx`) -----
     /// Gruppe der Sterne.
@@ -1230,4 +1306,56 @@ ui_strings! {
         "Die veröffentlichte Fassung bleibt im Marketplace. Zum Entfernen dort zurückziehen.";
     PRESET_SELECT = "Auswählen";
     MARKETPLACE_SHOW_IN_PRESETS = "In Presets anzeigen";
+
+    // ----- N11 Schaerfe pruefen (Task 10) -----
+    /// Menue „Bibliothek → Schärfe prüfen“ (`builtin.library.sharpness_check`).
+    CMD_LIBRARY_SHARPNESS_CHECK = "Schärfe prüfen";
+    /// Rueckfrage: Titel, „480“ + „ Bilder“ bzw. „1 Bild“, „, “, Dauer.
+    SHARP_CONFIRM_TITLE = "Schärfe prüfen";
+    SHARP_ONE_IMAGE = "1 Bild";
+    SHARP_IMAGES_SUFFIX = " Bilder";
+    SHARP_CONFIRM_SEP = ", ";
+    SHARP_CONFIRM_UNDER_MINUTE = "unter einer Minute";
+    SHARP_CONFIRM_ONE_MINUTE = "etwa eine Minute";
+    /// „etwa “ + „16“ + „ Minuten“.
+    SHARP_CONFIRM_MINUTES_PREFIX = "etwa ";
+    SHARP_CONFIRM_MINUTES_SUFFIX = " Minuten";
+    /// Ab 120 Minuten: „etwa “ + „4“ + „ Stunden“ (gerundet).
+    SHARP_CONFIRM_HOURS_SUFFIX = " Stunden";
+    SHARP_CONFIRM_HINT =
+        "Lumen prüft die Bilder im Hintergrund. Bewertungen und Markierungen bleiben unverändert.";
+    SHARP_CONFIRM_START = "Starten";
+    SHARP_CONFIRM_CANCEL = "Abbrechen";
+    /// Ansagen nach der Kandidaten-Abfrage.
+    SHARP_ALL_VALID = "Alle Bilder sind schon geprüft.";
+    SHARP_FAILED = "Die Schärfe-Prüfung konnte nicht starten.";
+    /// Jobleiste: „Schärfe “ + „12/480“ (+ „ · pausiert“).
+    SHARP_JOB_PREFIX = "Schärfe ";
+    SHARP_PAUSED = " · pausiert";
+    /// Abschluss: „Schärfe geprüft: “ + „480 Bilder“ + „.“; abgebrochen
+    /// „Schärfe-Prüfung abgebrochen: “ + „12“ + „ von “ + „480“ + „ geprüft.“;
+    /// dahinter ggf. „ 1 Bild ließ sich nicht prüfen.“ bzw. „ “ + „3“ +
+    /// „ Bilder ließen sich nicht prüfen.“
+    SHARP_DONE_PREFIX = "Schärfe geprüft: ";
+    SHARP_DONE_END = ".";
+    SHARP_DONE_CANCELLED_PREFIX = "Schärfe-Prüfung abgebrochen: ";
+    SHARP_DONE_CANCELLED_MID = " von ";
+    SHARP_DONE_CANCELLED_SUFFIX = " geprüft.";
+    SHARP_DONE_FAILED_ONE = " 1 Bild ließ sich nicht prüfen.";
+    SHARP_DONE_FAILED_PREFIX = " ";
+    SHARP_DONE_FAILED_SUFFIX = " Bilder ließen sich nicht prüfen.";
+    /// Beenden: „Schärfe-Prüfung läuft (“ + „12“ + „ / “ + „480“ +
+    /// „). Beenden bricht sie ab.“
+    SHARP_QUIT_PREFIX = "Schärfe-Prüfung läuft (";
+    SHARP_QUIT_SEP = " / ";
+    SHARP_QUIT_SUFFIX = "). Beenden bricht sie ab.";
+
+    // ----- N11 Schaerfe-Rahmen und Filter (Task 11) -----
+    /// Name des Symbols an Kachel/Zeile und Teil der Kachel-Beschreibung.
+    SHARPNESS_SHARP = "scharf";
+    SHARPNESS_UNSHARP = "unscharf";
+    /// Filter „Schärfe: alle / scharf / unscharf / ungeprüft“.
+    FILTER_SHARPNESS_CAPTION = "Schärfe";
+    FILTER_SHARPNESS_ALL = "alle";
+    FILTER_SHARPNESS_UNCHECKED = "ungeprüft";
 }

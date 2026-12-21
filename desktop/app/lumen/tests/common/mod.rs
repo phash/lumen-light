@@ -5,6 +5,7 @@ pub mod fake_catalog;
 pub mod fake_dialog;
 pub mod fake_export;
 pub mod fake_net;
+pub mod fake_sharp;
 pub mod library;
 
 use std::path::PathBuf;
@@ -13,6 +14,13 @@ use egui_kittest::kittest::{Queryable, by};
 use egui_kittest::{Harness, Node};
 use lumen::LumenApp;
 use lumen::render::FakeRenderer;
+
+/// Pfad als TOML-Zeichenkette samt Anfuehrungszeichen (`"..."`, Backslashes
+/// maskiert). Windows-Pfade (`\\?\C:\...`) waeren mit `format!("\"{}\"")`
+/// kein gueltiges TOML (N11 Task 14, Windows-VM).
+pub fn toml_pfad(p: &std::path::Path) -> String {
+    toml::Value::String(p.display().to_string()).to_string()
+}
 
 /// Repo-Wurzel fuer Laufzeit-Pfade: `LUMEN_REPO_ROOT`, sonst relativ zum
 /// Crate (wie lumen-core `tests/common::repo_root`).

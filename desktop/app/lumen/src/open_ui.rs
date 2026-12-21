@@ -294,11 +294,26 @@ impl FileDialogPort for RfdDialog {
     }
 
     fn pick_folder(&self, start: Option<PathBuf>) -> Result<Option<PathBuf>, DialogMissing> {
+        self.folder(start, strings::DIALOG_FOLDER_TITLE)
+    }
+
+    fn pick_lumen_folder(&self, start: Option<PathBuf>) -> Result<Option<PathBuf>, DialogMissing> {
+        self.folder(start, strings::DIALOG_LUMEN_FOLDER_TITLE)
+    }
+}
+
+impl RfdDialog {
+    /// Ordnerwahl mit Titel (`pick_folder`, `pick_lumen_folder`).
+    fn folder(
+        &self,
+        start: Option<PathBuf>,
+        title: &str,
+    ) -> Result<Option<PathBuf>, DialogMissing> {
         let portal = cfg!(target_os = "linux") && portal_usable(&PortalEnv::from_env());
         if !dialog_backend_present(portal, zenity_on_path()) {
             return Err(DialogMissing);
         }
-        let mut d = rfd::FileDialog::new().set_title(strings::DIALOG_FOLDER_TITLE);
+        let mut d = rfd::FileDialog::new().set_title(title);
         if let Some(s) = start {
             d = d.set_directory(s);
         }

@@ -3,10 +3,13 @@
 
 mod common;
 
+#[cfg(unix)]
 use std::collections::BTreeSet;
+#[cfg(unix)]
 use std::process::Command;
 
 use common::repo_root;
+#[cfg(unix)]
 use lumen_core::formats::SUPPORTED_EXT;
 
 fn vorlage() -> String {
@@ -34,6 +37,14 @@ fn pflichtzeilen_stehen_in_der_vorlage() {
     }
 }
 
+/// Braucht `bash` (Skript `release-common.sh`); die Windows-VM hat keins.
+#[cfg(not(unix))]
+#[test]
+fn jede_endung_hat_einen_mime_typ() {
+    eprintln!("SKIP jede_endung_hat_einen_mime_typ (Windows)");
+}
+
+#[cfg(unix)]
 #[test]
 fn jede_endung_hat_einen_mime_typ() {
     let skript = repo_root().join("desktop/scripts/release-common.sh");

@@ -8,6 +8,10 @@ use std::collections::HashSet;
 use lumen_core::library::filter::{ColorLabelFilter, FlagFilter, ImageSort, LibraryFilter};
 use lumen_core::library::meta::{ColorLabel, ImageFlag, ImageMeta};
 use lumen_core::library::query::{QueryRow, compare, matches, merge_sticky};
+use lumen_core::library::sharpness::{
+    SHARPNESS_VERDICT_VERSION, SharpnessFilter, SharpnessRecord, SharpnessState, SharpnessVerdict,
+    sharpness_state,
+};
 use lumen_core::util::natural::natural_key;
 
 fn row(id: i64, rating: u8, label: Option<ColorLabel>, flag: ImageFlag) -> QueryRow {
@@ -20,6 +24,7 @@ fn row(id: i64, rating: u8, label: Option<ColorLabel>, flag: ImageFlag) -> Query
         },
         sort_time: 0,
         name_key: natural_key(&format!("DSC_{id}.NEF")),
+        sharpness: SharpnessState::Unchecked,
     }
 }
 
@@ -29,6 +34,7 @@ fn filter(min_rating: u8, labels: &[ColorLabelFilter], flag: FlagFilter) -> Libr
         color_labels: labels.to_vec(),
         flag,
         sort: ImageSort::CreatedDesc,
+        sharpness: SharpnessFilter::All,
     }
 }
 
@@ -129,6 +135,7 @@ fn sortierungen_mit_tiebreak() {
         },
         sort_time: t,
         name_key: natural_key(name),
+        sharpness: SharpnessState::Unchecked,
     };
     let rows = [
         mk(5, 100, 3, "b"),
@@ -181,4 +188,116 @@ fn sticky_bleibt_an_stelle() {
     assert_eq!(merge_sticky(&[1, 3], &[1, 3], &set(&[8])), [1, 3]);
     // Ohne Sticky = fresh.
     assert_eq!(merge_sticky(&[4, 1], &[1, 2, 4], &set(&[])), [4, 1]);
+}
+
+fn mit_schaerfe(id: i64, s: SharpnessState) -> QueryRow {
+    QueryRow {
+        sharpness: s,
+        ..row(id, 0, None, ImageFlag::None)
+    }
+}
+
+#[test]
+fn schaerfe_filter() {
+    let rows = [
+        mit_schaerfe(1, SharpnessState::Unchecked),
+        mit_schaerfe(2, SharpnessState::Sharp),
+        mit_schaerfe(3, SharpnessState::Unsharp),
+        mit_schaerfe(4, SharpnessState::Unknown),
+    ];
+    let treffer = |sf: SharpnessFilter| -> Vec<i64> {
+        let f = LibraryFilter {
+            sharpness: sf,
+            ..LibraryFilter::default()
+        };
+        rows.iter()
+            .filter(|r| matches(r, &f))
+            .map(|r| r.id)
+            .collect()
+    };
+    assert_eq!(treffer(SharpnessFilter::All), vec![1, 2, 3, 4]);
+    assert_eq!(treffer(SharpnessFilter::Sharp), vec![2]);
+    // Nicht beurteilbar ist nie „unscharf“ (Aussortieren trifft es nie)
+    // und nie „ungeprueft“ (es wurde gemessen).
+    assert_eq!(treffer(SharpnessFilter::Unsharp), vec![3]);
+    assert_eq!(treffer(SharpnessFilter::Unchecked), vec![1]);
+    // UND mit den anderen Filtern.
+    let f = LibraryFilter {
+        min_rating: 1,
+        sharpness: SharpnessFilter::Sharp,
+        ..LibraryFilter::default()
+    };
+    assert!(!matches(&rows[1], &f));
+}
+
+fn urteil(verdict: SharpnessVerdict, sha256: Option<[u8; 32]>) -> SharpnessRecord {
+    SharpnessRecord {
+        verdict,
+        version: SHARPNESS_VERDICT_VERSION,
+        size: 1000,
+        mtime_ns: 50,
+        sha256,
+    }
+}
+
+#[test]
+fn schaerfe_zustand_gueltigkeit() {
+    let h1 = Some([1u8; 32]);
+    let h2 = Some([2u8; 32]);
+    // Kein Urteil.
+    assert_eq!(
+        sharpness_state(None, 1000, 50, h1),
+        SharpnessState::Unchecked
+    );
+    // Gueltig ohne Hash: Groesse + mtime gleich; die drei Urteile.
+    for (v, s) in [
+        (SharpnessVerdict::Sharp, SharpnessState::Sharp),
+        (SharpnessVerdict::Unsharp, SharpnessState::Unsharp),
+        (SharpnessVerdict::Unknown, SharpnessState::Unknown),
+    ] {
+        assert_eq!(sharpness_state(Some(&urteil(v, None)), 1000, 50, None), s);
+    }
+    let scharf = urteil(SharpnessVerdict::Sharp, None);
+    // Andere Messversion: veraltet.
+    let alt = SharpnessRecord {
+        version: SHARPNESS_VERDICT_VERSION + 1,
+        ..scharf
+    };
+    assert_eq!(
+        sharpness_state(Some(&alt), 1000, 50, None),
+        SharpnessState::Unchecked
+    );
+    // Ohne Hash: Groesse oder mtime anders = Datei geaendert.
+    assert_eq!(
+        sharpness_state(Some(&scharf), 1001, 50, None),
+        SharpnessState::Unchecked
+    );
+    assert_eq!(
+        sharpness_state(Some(&scharf), 1000, 51, None),
+        SharpnessState::Unchecked
+    );
+    // Nur eine Seite hat einen Hash: Groesse + mtime zaehlen.
+    assert_eq!(
+        sharpness_state(Some(&scharf), 1000, 50, h1),
+        SharpnessState::Sharp
+    );
+    let mit_hash = urteil(SharpnessVerdict::Sharp, h1);
+    assert_eq!(
+        sharpness_state(Some(&mit_hash), 1000, 50, None),
+        SharpnessState::Sharp
+    );
+    assert_eq!(
+        sharpness_state(Some(&mit_hash), 1000, 51, None),
+        SharpnessState::Unchecked
+    );
+    // Beide Hashes: nur der Hash zaehlt. Gleich bei anderem mtime = gueltig.
+    assert_eq!(
+        sharpness_state(Some(&mit_hash), 999, 77, h1),
+        SharpnessState::Sharp
+    );
+    // Hash verschieden, mtime gleich -> ungeprueft (Preflight F12).
+    assert_eq!(
+        sharpness_state(Some(&mit_hash), 1000, 50, h2),
+        SharpnessState::Unchecked
+    );
 }

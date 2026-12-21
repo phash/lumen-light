@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use lumen_core::library::meta::{ColorLabel, ImageFlag, ImageMeta};
+use lumen_core::library::sharpness::SharpnessState;
 
 use crate::ids::{FolderId, ImageId, VolumeId};
 
@@ -124,4 +125,24 @@ pub struct ImageRow {
     /// `edits.edit_hash`, `None` ohne Bearbeitungszeile.
     pub edit_hash: Option<[u8; 32]>,
     pub imported_at: i64,
+    /// N11: Zustand des gespeicherten Schaerfe-Urteils (`sharpness_state`).
+    pub sharpness: SharpnessState,
+}
+
+/// N11: Bild ohne gueltiges Schaerfe-Urteil, das der Schaerfe-Check messen
+/// soll (`Catalog::sharpness_candidates`). Traegt alles, was der Mess-Thread
+/// fuer Messung und `SharpnessRecord` braucht (die App nutzt den Typ direkt,
+/// Preflight F19): Pfad zum Lesen, `size`/`mtime_ns`/`content_sha256` zur
+/// Messzeit, `offline`/`missing` zum Ueberspringen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharpCandidate {
+    pub id: ImageId,
+    /// Absolut wie `ImageRow::path` (auch offline: letzter bekannter Ort).
+    pub path: PathBuf,
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub content_sha256: Option<[u8; 32]>,
+    /// Volume gerade nicht eingehaengt.
+    pub offline: bool,
+    pub missing: bool,
 }

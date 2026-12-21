@@ -2,7 +2,8 @@
 //! „Referenz-Import“, Regeln). Rekursiv mit `walkdir`, symbolische Links (und
 //! unter Windows Junctions) werden nie verfolgt, versteckte Eintraege und
 //! `.lumen-tmp-*` uebersprungen, Namen ausserhalb von UTF-8 gezaehlt (A10).
-//! Export-Unterordner (`is_export_dir`, N8) werden nicht betreten.
+//! Export-Unterordner (`is_export_dir`, N8) und der eigene Lumen-Ordner
+//! (`in_own_dir`, N11) werden nicht betreten.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,6 +69,28 @@ pub fn in_export_dir(root: &Path, path: &Path) -> bool {
         rel.components()
             .any(|c| c.as_os_str().to_str().is_some_and(is_export_dir))
     })
+}
+
+/// Schluessel der eigenen Lumen-Ordner (Daten- und Cache-Wurzel) fuer
+/// `in_own_dir`: kanonisch, soweit vorhanden, unter Windows ohne
+/// Gross/Klein (`own_writes::same_key`).
+pub(crate) fn own_keys(dirs: &[&Path]) -> Vec<PathBuf> {
+    dirs.iter()
+        .map(|d| crate::own_writes::same_key(&crate::card::resolve_lenient(d)))
+        .collect()
+}
+
+/// Liegt `path` in einem eigenen Lumen-Ordner (oder ist er einer)? Liegt
+/// der Lumen-Ordner in einer importierten Wurzel (N11: frei waehlbar, z. B.
+/// `D:\Fotos\Lumen`), kommen seine Vorschaubilder und Ausweich-
+/// Begleitdateien so nie als Fotos in den Katalog (Final-Review storage-1).
+/// `path` stammt aus einem Durchlauf ab einer kanonischen Wurzel.
+pub(crate) fn in_own_dir(path: &Path, own: &[PathBuf]) -> bool {
+    if own.is_empty() {
+        return false;
+    }
+    let k = crate::own_writes::same_key(path);
+    own.iter().any(|o| k.starts_with(o))
 }
 
 /// Ein Fund im Baum.
@@ -142,10 +165,11 @@ pub(crate) fn mtime_ns(m: &std::fs::Metadata) -> i64 {
 
 /// Durchlaeuft `root` (kanonisch, liegt bei `root_rel` auf seinem Volume).
 /// `f` bekommt jeden Fund; `false` beendet den Durchlauf. Prueft `cancel` je
-/// Eintrag.
+/// Eintrag. Ordner in `own` (`own_keys`) werden uebersprungen wie versteckte.
 pub(crate) fn walk(
     root: &Path,
     root_rel: &str,
+    own: &[PathBuf],
     cancel: &AtomicBool,
     mut f: impl FnMut(WalkEvent<'_>) -> bool,
 ) {
@@ -206,7 +230,7 @@ pub(crate) fn walk(
             continue;
         };
         if ft.is_dir() {
-            if hidden || name.starts_with('.') || is_export_dir(name) {
+            if hidden || name.starts_with('.') || is_export_dir(name) || in_own_dir(e.path(), own) {
                 it.skip_current_dir();
                 if let Some(rel) = rel_of(root, root_rel, e.path())
                     && !f(WalkEvent::Skipped { rel })

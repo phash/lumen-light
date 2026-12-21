@@ -42,6 +42,9 @@ noch nicht gebaut. Offene Teilpunkte stehen als „offen bei Manuel“ dabei.
 | [ADR-24](#adr-24-alle-aktionen-als-befehle-über-den-commandbus-seitenleiste-aus-paneldesc) | Alle Aktionen über den `CommandBus`, Seitenleiste aus `PanelDesc` | N3 | Plugin-Spec / N3-Spec | Umgesetzt |
 | [ADR-25](#adr-25-test-ids--web-data-testid-als-accesskit-author_id) | Test-IDs = Web-`data-testid` als AccessKit-`author_id` | N3 | Manuel | Angenommen |
 | [ADR-26](#adr-26-app-spricht-mit-dem-katalog-nur-über-den-port-catalogport) | App spricht mit dem Katalog nur über den Port `CatalogPort` | N6 | Builder (Plan-Ruling 3) | Umgesetzt |
+| [ADR-27](#adr-27-installer-startet-ohne-adminrechte-uac-nur-für-für-alle) | Installer startet ohne Adminrechte, UAC nur für „Für alle“ | N11 | Manuel (Spec) / Builder (Spike) | Umgesetzt, UAC-Abnahme offen |
+| [ADR-28](#adr-28-menü-unter-lupe-und-vergleich-nach-positivliste) | Menü unter Lupe und Vergleich nach Positivliste | N11 | Spec / Builder (Task 7) | Umgesetzt |
+| [ADR-29](#adr-29-schärfe-urteil-aus-dem-größten-scharfen-bereich-mit-messversion) | Schärfe-Urteil aus dem größten scharfen Bereich, mit Messversion | N11 | Spec / Builder (Task 8, vorläufig) | Umgesetzt, Kalibrierung offen |
 
 ---
 
@@ -630,3 +633,70 @@ prüfbar sein. Der Katalog arbeitet asynchron in eigenen Threads.
 
 **Quelle.** [N6-Spec](../../superpowers/specs/2026-12-05-n6-catalog-design.md),
 „Builder-Rulings des Plans (umgesetzt)“ 3; `CLAUDE.md`, Abschnitt „Katalog `lumen-catalog` (N6)“.
+
+## ADR-27 Installer startet ohne Adminrechte, UAC nur für „Für alle“
+
+**Status.** Umgesetzt (N11 Task 12/13); die UAC-Rückfrage selbst prüft Manuel von Hand.
+
+**Kontext.** N10 installierte nur pro Benutzer. Rechner mit mehreren Konten brauchen eine Installation
+„für alle“, ohne dass die übliche Installation Adminrechte verlangt. Lumen selbst darf nie erhöht
+laufen, die Datenablage bleibt pro Benutzer.
+
+**Entscheidung.** `RequestExecutionLevel user`; eine eigene nsDialogs-Seite fragt die Art.
+„Für alle“ startet das Setup per `ExecShellWait "runas"` mit `/AllUsers /S [/Desktop] /D=` erhöht neu
+und prüft danach HKLM (`DisplayVersion`, `InstallLocation`) und `lumen.exe`. `MultiUser.nsh` scheidet
+aus: es bietet die Seite nur mit `MULTIUSER_EXECUTIONLEVEL` Admin/Power/Highest an. Registry nur über
+`SHCTX` mit `SetRegView 64`. „Lumen starten“ über `explorer.exe`. Ein Artwechsel entfernt die andere
+Installation erst im Abschnitt Install; scheitert das, wird nichts installiert (Exit 3). `/S` ohne
+Schalter behält die Art der einzigen Installation (Ruling M4).
+
+**Konsequenzen.**
+- Abgelehnte UAC lässt die alte Installation unberührt, das Setup kehrt zur ersten Seite zurück.
+- Exit-Codes 0/2/3/4 für Verteilwerkzeuge; ohne Adminrechte endet `/S` für „für alle“ mit 4.
+- Die VM-golden-Platte hat UAC aus (`EnableLUA=0`): der VM-Test belegt die Abläufe, nicht die Rückfrage.
+
+**Quelle.** [N11-Spec](../../superpowers/specs/2026-12-20-n11-workflow-design.md), Abschnitt 1 und
+Nachtrag „Umsetzung“; `desktop/packaging/windows/lumen.nsi`, `desktop/scripts/nsis-test.sh`.
+
+## ADR-28 Menü unter Lupe und Vergleich nach Positivliste
+
+**Status.** Umgesetzt (N11 Task 6/7).
+
+**Kontext.** Lupe und Vergleich waren Vollbild-Modale; Menü und Reiter waren darunter nicht
+erreichbar. Als Bereich unter der Menüleiste sind sie erreichbar, aber viele Befehle (Export, Import,
+Verschieben, Schärfe prüfen …) würden dann unter einer offenen, verdeckten Ansicht laufen.
+
+**Entscheidung.** Lupe und Vergleich zeichnen in den `CentralPanel` unter `lumen-menu` und
+`lumen-view-tabs` (AccessKit `Region`, kein Modal). `commands::MENU_UNDER_OVERLAY` listet die
+11 Befehle, die darunter erlaubt sind (Reiter, Beenden, Schärfe-Overlay, Hilfe, Über, XMP schreiben,
+Auto-Weiter); jeder andere Menü- und Plugin-Befehl ist aus. Reiter Editor öffnet das Lupenbild,
+Bibliothek/Marketplace schließen die Lupe.
+
+**Konsequenzen.**
+- Neue Menübefehle sind unter der Lupe automatisch aus; wer sie dort braucht, trägt sie bewusst ein.
+- Der Test `menue_unter_lupe_und_vergleich` prüft jede Menü-ID gegen die Liste.
+
+**Quelle.** [N11-Spec](../../superpowers/specs/2026-12-20-n11-workflow-design.md), Abschnitt 3;
+`desktop/app/lumen/src/commands.rs`.
+
+## ADR-29 Schärfe-Urteil aus dem größten scharfen Bereich, mit Messversion
+
+**Status.** Umgesetzt (N11 Task 8–11); Schwellen vorläufig, kalibriert nur auf dem Testkorpus.
+
+**Kontext.** Manuel will beim Aussortieren sehen, welche Bilder unscharf sind. Ein Mittelwert über
+das Bild bestraft gewollte Unschärfe (Freisteller); ein Bild ist scharf, wenn irgendwo ein
+zusammenhängender scharfer Bereich ist.
+
+**Entscheidung.** `judge_file` misst die Schärfe-Heatmap des vollen Decodes (wie das Overlay der
+Lupe, 1600 px Kantenmaske). Scharf ist ein Bild, wenn der größte 4-Nachbar-Cluster von Blöcken mit
+Wert ≥ `HEAT_HI` (5,0) mindestens `SHARP_MIN_BLOCKS` (4) Blöcke hat; ohne strukturierte Blöcke
+`unknown`, sonst `unsharp`. Das Urteil steht mit `SHARPNESS_VERDICT_VERSION`, Größe, mtime und
+Inhalts-Hash im Katalog (Migration 004); gültig nur bei gleicher Version und gleicher Datei (Hash, wenn
+beide da sind, sonst Größe + mtime). `unknown` zählt nie als unscharf.
+
+**Konsequenzen.**
+- Ändert sich die Regel oder ein Wert, steigt die Messversion; alte Urteile gelten als ungeprüft.
+- Kalibrierung über `lumen-bench sharpness-calib --labels`; Manuels markierte Menge steht aus.
+
+**Quelle.** [N11-Spec](../../superpowers/specs/2026-12-20-n11-workflow-design.md), Abschnitt 4 und
+Nachtrag; Ledger [2026-12-20-n11-ledger.md](../../superpowers/plans/2026-12-20-n11-ledger.md).

@@ -137,6 +137,12 @@ test_ids! {
     ONBOARDING_ADD_FOLDER = "onboarding-add-folder";
     ONBOARDING_UPDATE_CHECK = "onboarding-update-check";
     ONBOARDING_CATALOG_PATH = "onboarding-catalog-path";
+    /// Seite „Lumen-Ordner“ (N11, Desktop-neu): Pfad, „Anderen Ordner wählen …“,
+    /// Ablehnung, Frage „Vorhandenen Lumen-Katalog verwenden?“.
+    ONBOARDING_FOLDER_PATH = "onboarding-folder-path";
+    ONBOARDING_FOLDER_CHOOSE = "onboarding-folder-choose";
+    ONBOARDING_FOLDER_ERROR = "onboarding-folder-error";
+    ONBOARDING_FOLDER_ADOPT = "onboarding-folder-adopt";
     /// Dialog „Bearbeitung von … konnte nicht gespeichert werden.“ beim Beenden.
     QUIT_DIALOG = "quit-dialog";
     /// Knopf „Trotzdem beenden“.
@@ -207,12 +213,37 @@ test_ids! {
     CATALOG_CORRUPT = "catalog-corrupt";
     CATALOG_RESTORE_BACKUP = "catalog-restore-backup";
     CATALOG_RECREATE = "catalog-recreate";
+    // Lumen-Ordner nicht erreichbar (N11, Desktop-neu).
+    CATALOG_MISSING = "catalog-missing";
+    CATALOG_MISSING_RETRY = "catalog-missing-retry";
+    CATALOG_MISSING_CHOOSE = "catalog-missing-choose";
+    /// Rueckfrage „Neuen, leeren Katalog anlegen?“ (N11): Anlegen, Abbrechen.
+    CATALOG_NEW_CONFIRM = "catalog-new-confirm";
+    CATALOG_NEW_CANCEL = "catalog-new-cancel";
+    /// Platzhalter der Bibliothek, bis der Lumen-Ordner feststeht (N11).
+    CATALOG_AWAIT_FOLDER = "catalog-await-folder";
+    // Lumen-Ordner verschieben (N11 Task 5, Desktop-neu): Rueckfrage mit
+    // Verschieben/Abbrechen, Fortschritt mit Abbrechen, Fehler und „bitte
+    // warten“ mit Schliessen, Hinweis auf die alten Daten.
+    MOVE_CONFIRM = "move-confirm";
+    MOVE_CONFIRM_YES = "move-confirm-yes";
+    MOVE_CONFIRM_NO = "move-confirm-no";
+    MOVE_PROGRESS = "move-progress";
+    MOVE_CANCEL = "move-cancel";
+    MOVE_ERROR = "move-error";
+    MOVE_BUSY = "move-busy";
+    MOVE_CLOSE = "move-close";
+    MOVE_OLD_DATA = "move-old-data";
+    MOVE_OLD_DATA_DELETE = "move-old-data-delete";
+    MOVE_OLD_DATA_CLOSE = "move-old-data-close";
     MENU_LIBRARY = "editor-menu-bibliothek";
     // Filterleiste (`FilterBar.tsx`, Web-IDs; `library-tile-size` Desktop-neu).
     LIBRARY_FILTER_BAR = "library-filter-bar";
     FILTER_MIN_RATING = "filter-min-rating";
     FILTER_LABEL_NONE = "filter-label-none";
     FILTER_FLAG = "filter-flag";
+    /// N11: Filter „Schärfe“.
+    FILTER_SHARPNESS = "filter-sharpness";
     FILTER_SORT = "filter-sort";
     FILTER_RESET = "filter-reset";
     LIBRARY_VIEW_GRID = "library-view-grid";
@@ -324,6 +355,16 @@ test_ids! {
     EXPORT_QUIT_DIALOG = "export-quit-dialog";
     EXPORT_QUIT_ANYWAY = "export-quit-anyway";
     EXPORT_QUIT_CANCEL = "export-quit-cancel";
+
+    // N11 Schaerfe pruefen (Task 10, Desktop-neu): Rueckfrage, Jobleiste,
+    // Abschluss-Hinweis.
+    SHARP_CONFIRM = "sharp-confirm";
+    SHARP_CONFIRM_START = "sharp-confirm-start";
+    SHARP_CONFIRM_CANCEL = "sharp-confirm-cancel";
+    SHARP_JOB = "sharp-job";
+    SHARP_JOB_CANCEL = "sharp-job-cancel";
+    SHARP_DONE = "sharp-done";
+    SHARP_DONE_CLOSE = "sharp-done-close";
 
     // N7 Lupe (`Loupe.tsx`).
     LOUPE = "loupe";
@@ -724,6 +765,16 @@ pub fn row_prefix(id: lumen_catalog::ImageId) -> String {
 /// Labelbalken der Kachel (`tile-{id}-label-bar`).
 pub fn tile_label_bar(id: lumen_catalog::ImageId) -> String {
     format!("tile-{}-label-bar", id.0)
+}
+
+/// Schaerfe-Symbol der Kachel (`tile-{id}-sharpness`, N11).
+pub fn tile_sharpness(id: lumen_catalog::ImageId) -> String {
+    format!("tile-{}-sharpness", id.0)
+}
+
+/// Schaerfe-Symbol der Listenzeile (`row-{id}-sharpness`, N11).
+pub fn row_sharpness(id: lumen_catalog::ImageId) -> String {
+    format!("row-{}-sharpness", id.0)
 }
 
 pub fn image_select(id: lumen_catalog::ImageId) -> String {

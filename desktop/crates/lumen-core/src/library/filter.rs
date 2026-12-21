@@ -1,6 +1,7 @@
 //! Port von `frontend/src/library/filterUrl.ts` (plus `isFilterActive` und
 //! den Konstanten aus `FilterBar.tsx`): Filter/Sortierung der Bibliothek als
-//! Schluessel-Wert-Paare (`minRating`, `colorLabel` mehrfach, `flag`, `sort`).
+//! Schluessel-Wert-Paare (`minRating`, `colorLabel` mehrfach, `flag`, `sort`,
+//! N11 `sharpness`).
 //!
 //! Die Paare sind bereits dekodiert; URL-Kodierung (form-urlencoded) macht der
 //! Aufrufer. Ungueltige Werte fallen still auf den Default zurueck,
@@ -9,6 +10,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::meta::MAX_RATING;
+use super::sharpness::SharpnessFilter;
 
 /// Farblabel-Filter: die 5 Farben plus `none` (Bilder ohne Label).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -116,17 +118,23 @@ pub struct LibraryFilter {
     pub color_labels: Vec<ColorLabelFilter>,
     pub flag: FlagFilter,
     pub sort: ImageSort,
+    /// N11: entfaellt im JSON bei „alle“ (eingefrorene Vektoren bytegleich).
+    #[serde(default, skip_serializing_if = "SharpnessFilter::is_all")]
+    pub sharpness: SharpnessFilter,
 }
 
 impl LibraryFilter {
     /// `isFilterActive`: die Sortierung zaehlt nicht.
     pub fn is_active(&self) -> bool {
-        self.min_rating > 0 || !self.color_labels.is_empty() || self.flag != FlagFilter::All
+        self.min_rating > 0
+            || !self.color_labels.is_empty()
+            || self.flag != FlagFilter::All
+            || !self.sharpness.is_all()
     }
 }
 
-/// Die vier Filter-Schluessel (`FILTER_PARAM_KEYS`).
-pub const FILTER_PARAM_KEYS: [&str; 4] = ["minRating", "colorLabel", "flag", "sort"];
+/// Die Filter-Schluessel (`FILTER_PARAM_KEYS`, N11: `sharpness` am Ende).
+pub const FILTER_PARAM_KEYS: [&str; 5] = ["minRating", "colorLabel", "flag", "sort", "sharpness"];
 
 /// `filterFromParams` auf dekodierten Paaren. Skalare Schluessel: der erste
 /// Wert zaehlt. `minRating` muss genau eine ASCII-Ziffer sein (`/^\d$/`) und
@@ -136,6 +144,7 @@ pub fn filter_from_pairs<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>
     let mut rating: Option<&str> = None;
     let mut flag: Option<&str> = None;
     let mut sort: Option<&str> = None;
+    let mut sharpness: Option<&str> = None;
     let mut labels = [false; 6];
     for (k, v) in pairs {
         match k {
@@ -147,6 +156,9 @@ pub fn filter_from_pairs<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>
             }
             "sort" => {
                 sort.get_or_insert(v);
+            }
+            "sharpness" => {
+                sharpness.get_or_insert(v);
             }
             "colorLabel" => {
                 if let Some(i) = COLOR_LABEL_FILTER_ORDER
@@ -178,12 +190,16 @@ pub fn filter_from_pairs<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>
             .into_iter()
             .find(|s| sort == Some(s.wire_name()))
             .unwrap_or_default(),
+        sharpness: SharpnessFilter::ALL
+            .into_iter()
+            .find(|s| sharpness == Some(s.wire_name()))
+            .unwrap_or_default(),
     }
 }
 
 /// `filterToParams`: fremde Paare aus `current` bleiben in ihrer Reihenfolge
 /// stehen, alle Filter-Paare werden ersetzt und hinten angehaengt (minRating,
-/// jedes Label wie gegeben, flag, sort); Default-Werte entfallen.
+/// jedes Label wie gegeben, flag, sort, sharpness); Default-Werte entfallen.
 pub fn filter_to_pairs(
     filter: &LibraryFilter,
     current: &[(String, String)],
@@ -205,6 +221,9 @@ pub fn filter_to_pairs(
     }
     if filter.sort != ImageSort::CreatedDesc {
         push("sort", filter.sort.wire_name());
+    }
+    if !filter.sharpness.is_all() {
+        push("sharpness", filter.sharpness.wire_name());
     }
     next
 }

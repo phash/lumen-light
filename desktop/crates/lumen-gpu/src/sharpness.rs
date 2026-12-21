@@ -21,11 +21,14 @@
 //! neben einer Kante (auf der CPU gesetzt, der Overlay-Pass liest einen
 //! Texel), `EDGE_MIN..=255` = Kante mit Staerke `min(1, Gradient/T - 1)`.
 
+use std::path::Path;
 use std::sync::OnceLock;
+use std::time::Instant;
 
-use lumen_raw::Rgb16Image;
+pub use lumen_core::library::sharpness::SharpnessVerdict;
+use lumen_raw::{DecodeMode, DecoderRegistry, RawError, RawSource, Rgb16Image, TaskCx};
 
-use crate::denoise::{NOISE_CLASSES, NoiseModel};
+use crate::denoise::{NOISE_CLASSES, NoiseModel, estimate_noise};
 
 /// Kantenschwelle in Vielfachen des Sobel-Rauschens (Task 1: kleinstes K mit
 /// gepooltem reinem Rauschen < 0,1 % mit Abstand, max. 0,019 %).
@@ -297,6 +300,18 @@ struct Band {
 /// `std::thread::scope` mit `available_parallelism` Threads; das Ergebnis
 /// haengt nicht von der Aufteilung ab.
 pub fn measure(img: &Rgb16Image, noise: &NoiseModel, edges_long_edge: u32) -> SharpnessMap {
+    measure_with_threads(img, noise, edges_long_edge, threads())
+}
+
+/// Wie `measure`, aber mit hoechstens `max_threads` Threads (mindestens 1;
+/// N11 Schaerfe-Check: Obergrenze aus `CpuBudget::background_workers`).
+/// Das Ergebnis ist bitgleich zu `measure`.
+pub fn measure_with_threads(
+    img: &Rgb16Image,
+    noise: &NoiseModel,
+    edges_long_edge: u32,
+    max_threads: usize,
+) -> SharpnessMap {
     let th = Thresholds::from_noise(noise, img.width.max(img.height));
     let (w, h) = (img.width as usize, img.height as usize);
     // Mindestens 1 (7a-Review: 0 ergab eine leere Maskenzeile, Panik).
@@ -307,7 +322,7 @@ pub fn measure(img: &Rgb16Image, noise: &NoiseModel, edges_long_edge: u32) -> Sh
     let gw = w.div_ceil(bp);
     let gh = h.div_ceil(bp);
     let cmp = Cmp::new(&th);
-    let n = threads().min(gh).max(1);
+    let n = max_threads.max(1).min(gh).max(1);
     let per = gh.div_ceil(n);
     let bands: Vec<Band> = std::thread::scope(|s| {
         let hs: Vec<_> = (0..n)
@@ -475,4 +490,182 @@ fn tile_edges(img: &Rgb16Image, window: [u32; 4], th: &Thresholds) -> Vec<u8> {
         }
     });
     out
+}
+
+// ------------------------------------------------------------ N11 Urteil
+
+/// Mindestzahl 4-benachbarter Bloecke mit `heat >= HEAT_HI`, ab der ein Bild
+/// als scharf gilt (N11 Spec „Schärfe prüfen“ → „Urteil“). Vorlaeufig:
+/// Kalibrierung nur auf dem Testkorpus (Task 8 Step 7), Manuels markierte
+/// Menge steht aus.
+pub const SHARP_MIN_BLOCKS: u32 = 4;
+
+/// Kennzahlen der Heatmap fuer das Urteil.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VerdictStats {
+    /// Bloecke mit Struktur (`heat != HEAT_NO_STRUCTURE`).
+    pub structured: u32,
+    /// Strukturierte Bloecke mit `heat >= HEAT_HI`.
+    pub sharp_blocks: u32,
+    /// Groesster 4-zusammenhaengender Bereich scharfer Bloecke.
+    pub largest_cluster: u32,
+}
+
+/// `verdict_stats` mit `HEAT_HI` als Schwelle.
+pub fn verdict_stats(heat: &[f32], grid: [u32; 2]) -> VerdictStats {
+    verdict_stats_at(heat, grid, HEAT_HI)
+}
+
+/// Kennzahlen mit frei waehlbarer Schwelle (Kalibrierung `lumen-bench
+/// sharpness-calib` fegt sie ueber `HEAT_LO..=HEAT_HI`). Nachbarschaft = 4
+/// (links/rechts/oben/unten, kein Zeilenumbruch, keine Diagonale);
+/// Flutfuellung mit eigenem Stapel. `heat` hat `grid[0] * grid[1]` Werte.
+pub fn verdict_stats_at(heat: &[f32], grid: [u32; 2], threshold: f32) -> VerdictStats {
+    let (gw, gh) = (grid[0] as usize, grid[1] as usize);
+    assert_eq!(heat.len(), gw * gh, "Heatmap passt nicht zum Gitter");
+    let scharf = |v: f32| v.to_bits() != HEAT_NO_STRUCTURE.to_bits() && v >= threshold;
+    let structured = heat
+        .iter()
+        .filter(|v| v.to_bits() != HEAT_NO_STRUCTURE.to_bits())
+        .count() as u32;
+    let mut besucht = vec![false; heat.len()];
+    let mut stapel: Vec<usize> = Vec::new();
+    let (mut sharp_blocks, mut largest_cluster) = (0u32, 0u32);
+    for start in 0..heat.len() {
+        if besucht[start] || !scharf(heat[start]) {
+            continue;
+        }
+        besucht[start] = true;
+        stapel.push(start);
+        let mut groesse = 0u32;
+        while let Some(i) = stapel.pop() {
+            groesse += 1;
+            let (x, y) = (i % gw, i / gw);
+            let mut nachbar = |j: usize| {
+                if !besucht[j] && scharf(heat[j]) {
+                    besucht[j] = true;
+                    stapel.push(j);
+                }
+            };
+            if x > 0 {
+                nachbar(i - 1);
+            }
+            if x + 1 < gw {
+                nachbar(i + 1);
+            }
+            if y > 0 {
+                nachbar(i - gw);
+            }
+            if y + 1 < gh {
+                nachbar(i + gw);
+            }
+        }
+        sharp_blocks += groesse;
+        largest_cluster = largest_cluster.max(groesse);
+    }
+    VerdictStats {
+        structured,
+        sharp_blocks,
+        largest_cluster,
+    }
+}
+
+/// Regel: keine Struktur -> `Unknown`; `largest_cluster >= min_blocks` ->
+/// `Sharp`; sonst `Unsharp`.
+pub fn verdict_from_stats(s: &VerdictStats, min_blocks: u32) -> SharpnessVerdict {
+    if s.structured == 0 {
+        SharpnessVerdict::Unknown
+    } else if s.largest_cluster >= min_blocks {
+        SharpnessVerdict::Sharp
+    } else {
+        SharpnessVerdict::Unsharp
+    }
+}
+
+/// Urteil einer Messung mit `HEAT_HI` und `SHARP_MIN_BLOCKS`.
+pub fn verdict(map: &SharpnessMap) -> SharpnessVerdict {
+    verdict_from_stats(&verdict_stats(&map.heat, map.heat_grid), SHARP_MIN_BLOCKS)
+}
+
+/// Ergebnis von `judge_file`: Urteil, Kennzahlen und Zeiten (ms).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Judged {
+    pub verdict: SharpnessVerdict,
+    pub stats: VerdictStats,
+    pub decode_ms: f64,
+    pub noise_ms: f64,
+    pub measure_ms: f64,
+}
+
+/// Lange Kante der Kanten-Maske bei `judge_file` (die Maske wird nicht
+/// gebraucht; klein halten).
+const JUDGE_EDGES_LONG_EDGE: u32 = 1600;
+
+/// Misst eine Datei fuer den Schaerfe-Check (einziger Messweg fuer App und
+/// `lumen-bench`): Lesen ohne mmap (`RawSource::open_read`), voller Decode,
+/// `estimate_noise(img, 2)`, `measure_with_threads(.., measure_threads)`,
+/// Urteil; danach Bild freigeben und `lumen_raw::alloc::trim()`.
+pub fn judge_file(
+    registry: &DecoderRegistry,
+    path: &Path,
+    cx: &TaskCx,
+    measure_threads: usize,
+) -> Result<Judged, RawError> {
+    judge_file_heat(registry, path, cx, measure_threads).map(|j| j.judged)
+}
+
+/// `judge_file` plus Heatmap (Kalibrierung).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JudgedHeat {
+    pub judged: Judged,
+    pub heat: Vec<f32>,
+    pub heat_grid: [u32; 2],
+}
+
+/// Wie `judge_file`, gibt zusaetzlich die Heatmap (Werte, Gitter) zurueck
+/// (Kalibrierung: Kennzahlen fuer andere Schwellen). Gleicher Messweg.
+pub fn judge_file_heat(
+    registry: &DecoderRegistry,
+    path: &Path,
+    cx: &TaskCx,
+    measure_threads: usize,
+) -> Result<JudgedHeat, RawError> {
+    let t0 = Instant::now();
+    let src = RawSource::open_read(path)?;
+    let (img, _meta) = registry.decode(&src, DecodeMode::Full, cx)?;
+    drop(src);
+    let decode_ms = ms_seit(t0);
+    if cx.is_cancelled() {
+        drop(img);
+        lumen_raw::alloc::trim();
+        return Err(RawError::Cancelled);
+    }
+    let t1 = Instant::now();
+    let noise = estimate_noise(&img, 2);
+    let noise_ms = ms_seit(t1);
+    let t2 = Instant::now();
+    let map = measure_with_threads(&img, &noise, JUDGE_EDGES_LONG_EDGE, measure_threads);
+    let measure_ms = ms_seit(t2);
+    drop(img);
+    let SharpnessMap {
+        heat, heat_grid, ..
+    } = map;
+    lumen_raw::alloc::trim();
+    let stats = verdict_stats(&heat, heat_grid);
+    let judged = Judged {
+        verdict: verdict_from_stats(&stats, SHARP_MIN_BLOCKS),
+        stats,
+        decode_ms,
+        noise_ms,
+        measure_ms,
+    };
+    Ok(JudgedHeat {
+        judged,
+        heat,
+        heat_grid,
+    })
+}
+
+fn ms_seit(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
 }

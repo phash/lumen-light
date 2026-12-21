@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
+use lumen_core::library::sharpness::SharpnessRecord;
 use lumen_core::presets::PresetBody;
 use lumen_core::profile_groups::GroupSet;
 use lumen_core::sched::CpuBudget;
@@ -20,7 +21,7 @@ use rusqlite::ErrorCode;
 use crate::Notify;
 use crate::card::{CARD_ROOTS_ENV, CardId, card_roots_override};
 use crate::card_import::{CardImportPlan, CardReadStats, free_bytes};
-use crate::db::CatalogPaths;
+use crate::db::{CatalogPaths, OpenMode};
 use crate::edits::EditVersion;
 use crate::events::{CatalogEvent, Sink};
 use crate::hooks::HookRegistry;
@@ -77,7 +78,14 @@ impl Catalog {
     /// Volumes kommen vom System (`SystemVolumes`), Karten bei gesetztem
     /// `LUMEN_CARD_ROOTS` aus dieser Liste.
     pub fn open(paths: CatalogPaths, notify: Notify) -> Catalog {
-        Self::new_with_volumes(paths, notify, Box::new(SystemVolumes::new()))
+        Self::open_with_mode(paths, OpenMode::CreateIfMissing, notify)
+    }
+
+    /// Wie `open`, mit `OpenMode`: `MustExist` legt bei fehlendem
+    /// `catalog.sqlite` nichts an und meldet `OpenFailed(Missing)` (N11).
+    pub fn open_with_mode(paths: CatalogPaths, mode: OpenMode, notify: Notify) -> Catalog {
+        let roots = card_roots_override(std::env::var_os(CARD_ROOTS_ENV));
+        Self::build(paths, mode, notify, Box::new(SystemVolumes::new()), roots)
     }
 
     /// Wie `open`, aber mit eigener Volume-Quelle (Tests: `FakeVolumes`).
@@ -88,7 +96,7 @@ impl Catalog {
         volumes: Box<dyn VolumeSource>,
     ) -> Catalog {
         let roots = card_roots_override(std::env::var_os(CARD_ROOTS_ENV));
-        Self::build(paths, notify, volumes, roots)
+        Self::build(paths, OpenMode::CreateIfMissing, notify, volumes, roots)
     }
 
     /// Wie `new_with_volumes`, Karten aus dieser Liste (gleicher Pfad wie
@@ -100,11 +108,18 @@ impl Catalog {
         volumes: Box<dyn VolumeSource>,
         card_roots: Vec<PathBuf>,
     ) -> Catalog {
-        Self::build(paths, notify, volumes, Some(card_roots))
+        Self::build(
+            paths,
+            OpenMode::CreateIfMissing,
+            notify,
+            volumes,
+            Some(card_roots),
+        )
     }
 
     fn build(
         paths: CatalogPaths,
+        mode: OpenMode,
         notify: Notify,
         volumes: Box<dyn VolumeSource>,
         card_roots: Option<Vec<PathBuf>>,
@@ -123,6 +138,7 @@ impl Catalog {
             sink.clone(),
             hooks,
             paths.data_dir.clone(),
+            &paths.cache_dir,
             Arc::clone(&own),
         ));
 
@@ -141,6 +157,7 @@ impl Catalog {
         }
         let writer = Writer::new(
             paths,
+            mode,
             sink.clone(),
             read.clone(),
             corrupt,
@@ -228,6 +245,18 @@ impl Catalog {
     /// Zeilen → `Rows`/`QueryFailed` mit dieser Generation.
     pub fn fetch_rows(&self, ids: Vec<ImageId>, generation: u64) {
         let _ = self.read.send(ReaderCmd::Rows { ids, generation });
+    }
+
+    /// N11 Schaerfe-Check: Bilder aus `ids` ohne gueltiges Urteil →
+    /// `SharpnessCandidates` (Lese-Thread, Bloecke zu 500).
+    pub fn sharpness_candidates(&self, ids: Vec<ImageId>, req: u64) {
+        let _ = self.read.send(ReaderCmd::SharpnessCandidates { ids, req });
+    }
+
+    /// N11: Schaerfe-Urteil speichern → `ImagesChanged(vec![id])`, SQL-
+    /// Fehler → `Error`. Bewertung, Label, Markierung und XMP bleiben.
+    pub fn set_sharpness(&self, id: ImageId, rec: SharpnessRecord) {
+        self.send(CatalogCmd::SetSharpness { id, rec });
     }
 
     /// Meta-Stapel → `MetaDone`, bei Erfolg `ImagesChanged`.

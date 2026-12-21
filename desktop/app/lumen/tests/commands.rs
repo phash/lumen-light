@@ -4,14 +4,16 @@ mod common;
 
 use egui_kittest::kittest::{NodeT, Queryable, by};
 use lumen::builtin_panels::panel_cmd;
-use lumen::commands::{Command, CommandBus, CommandContext, CommandEnv, CommandSource};
+use lumen::commands::{
+    Command, CommandBus, CommandContext, CommandEnv, CommandSource, MENU_UNDER_OVERLAY,
+};
 use lumen::session::banner_cmd;
 use lumen::strings;
 use lumen::ui::{self, HistoryAvail, Menu, MenuModel};
 use lumen_core::editor::keys::{Overlay, cmd};
 
 /// Alle `cmd`-Konstanten (lumen-core, Builder-Ruling 6).
-const ALLE: [&str; 45] = [
+const ALLE: [&str; 46] = [
     cmd::ESCAPE,
     cmd::EDIT_RESET_ALL,
     cmd::VIEW_BYPASS_ON,
@@ -57,6 +59,8 @@ const ALLE: [&str; 45] = [
     cmd::IMPORT_CARD,
     // N8: „Datei → Exportieren …“ (Strg+E).
     cmd::FILE_EXPORT,
+    // N11 Task 5: „Datei → Lumen-Ordner verschieben …“.
+    cmd::FILE_MOVE_LUMEN_FOLDER,
     // N7 Task 12: „Presets → Presets verwalten …“ (Taste P).
     cmd::PRESETS_OPEN,
     // N7 Task 13: „Presets → Profil importieren …“ / „Als YAML exportieren …“.
@@ -69,12 +73,14 @@ const ALLE: [&str; 45] = [
 ];
 
 /// Menue „Bibliothek“ (Plan N6 Task 15/20): Kontext Bibliothek.
-const MENU_BIBLIOTHEK: [&str; 4] = [
+const MENU_BIBLIOTHEK: [&str; 5] = [
     cmd::LIBRARY_RESCAN,
     cmd::LIBRARY_REMOVE_SELECTED,
     cmd::LIBRARY_REBUILD_THUMBS,
     // N7 Task 14: „Bibliothek → Preset auf Auswahl anwenden …“.
     cmd::PRESETS_BATCH_APPLY,
+    // N11 Task 10: „Bibliothek → Schärfe prüfen“.
+    cmd::LIBRARY_SHARPNESS_CHECK,
 ];
 
 /// Bibliotheks-Befehle (Plan N6 Task 14): ohne Menue, Kontext Bibliothek.
@@ -167,6 +173,9 @@ fn env(selection: u32, editable: bool) -> CommandEnv {
         loaded_preset: false,
         batch_apply: false,
         batch_undo: false,
+        move_lumen_folder: false,
+        loupe_edit: false,
+        sharpness_check: false,
     }
 }
 
@@ -426,6 +435,7 @@ fn menue_pfade() {
             cmd::IMPORT_ADD_FOLDER,
             cmd::IMPORT_CARD,
             cmd::FILE_EXPORT,
+            cmd::FILE_MOVE_LUMEN_FOLDER,
             cmd::FILE_QUIT
         ]
     );
@@ -471,6 +481,7 @@ fn menue_pfade() {
             cmd::LIBRARY_REMOVE_SELECTED,
             cmd::LIBRARY_REBUILD_THUMBS,
             cmd::PRESETS_BATCH_APPLY,
+            cmd::LIBRARY_SHARPNESS_CHECK,
             cmd::LIBRARY_TOGGLE_XMP_WRITE,
             // Abschluss-Review R1: Auto-Weiter als Haekchen (Spec
             // „Tastenbelegung“, Menue-only-Umschalter).
@@ -550,7 +561,22 @@ fn menue_pfade() {
     // N9 Task 13: Konto-Leiste (in keinem Menue).
     assert_eq!(titel(cmd::ACCOUNT_LOGIN), "Anmelden");
     assert_eq!(titel(cmd::ACCOUNT_LOGOUT), "Abmelden");
-    assert_eq!(im_menue, 36);
+    // N11 Task 5: „Datei → Lumen-Ordner verschieben …“.
+    assert_eq!(
+        titel(cmd::FILE_MOVE_LUMEN_FOLDER),
+        strings::MENU_FILE_MOVE_LUMEN_FOLDER
+    );
+    assert_eq!(
+        strings::MENU_FILE_MOVE_LUMEN_FOLDER,
+        "Lumen-Ordner verschieben …"
+    );
+    // N11 Task 10: „Bibliothek → Schärfe prüfen“.
+    assert_eq!(
+        titel(cmd::LIBRARY_SHARPNESS_CHECK),
+        strings::CMD_LIBRARY_SHARPNESS_CHECK
+    );
+    assert_eq!(strings::CMD_LIBRARY_SHARPNESS_CHECK, "Schärfe prüfen");
+    assert_eq!(im_menue, 38);
 }
 
 #[test]
@@ -629,8 +655,8 @@ fn menue_folgt_dem_bus() {
                 gesamt += 1;
             }
         }
-        assert_eq!(gesamt, 36);
-        assert_eq!(erwartet.len(), 34);
+        assert_eq!(gesamt, 38);
+        assert_eq!(erwartet.len(), 36);
         // Gezeichnet: genau diese Eintraege mit dieser Freischaltung.
         let mut harness = common::harness_ui(|ui| {
             for m in Menu::ALL {
@@ -887,4 +913,152 @@ fn batch_befehle_folgen_der_freigabe() {
             ..env(1, true)
         }
     ));
+}
+
+/// N11 Task 5 (Pre-Flight F8): „Lumen-Ordner verschieben …“ nur mit
+/// `move_lumen_folder` (Katalog offen, keine Wurzel aus der Umgebung), in
+/// Editor und Bibliothek.
+#[test]
+fn lumen_ordner_verschieben_freischaltung() {
+    let bus = CommandBus::builtin();
+    let c = bus.get(cmd::FILE_MOVE_LUMEN_FOLDER).unwrap();
+    assert_eq!(c.context, CommandContext::Global);
+    assert_eq!(c.menu_path, Some(strings::MENU_FILE));
+    assert_eq!(
+        cmd::FILE_MOVE_LUMEN_FOLDER,
+        "builtin.file.move_lumen_folder"
+    );
+    let ohne = env(0, false);
+    assert!(!bus.is_enabled(cmd::FILE_MOVE_LUMEN_FOLDER, &ohne));
+    let bib = CommandEnv {
+        editor: false,
+        library: true,
+        catalog: true,
+        ..ohne
+    };
+    assert!(!bus.is_enabled(cmd::FILE_MOVE_LUMEN_FOLDER, &bib));
+    for e in [bib, ohne] {
+        assert!(bus.is_enabled(
+            cmd::FILE_MOVE_LUMEN_FOLDER,
+            &CommandEnv {
+                move_lumen_folder: true,
+                ..e
+            }
+        ));
+    }
+}
+
+/// N11 Task 10 (Pre-Flight F8): „Bibliothek → Schärfe prüfen“ nur in der
+/// Bibliothek mit `sharpness_check` (Katalog offen, kein Lauf aktiv).
+#[test]
+fn schaerfe_pruefen_freischaltung() {
+    let bus = CommandBus::builtin();
+    let c = bus.get(cmd::LIBRARY_SHARPNESS_CHECK).unwrap();
+    assert_eq!(
+        cmd::LIBRARY_SHARPNESS_CHECK,
+        "builtin.library.sharpness_check"
+    );
+    assert_eq!(c.context, CommandContext::Library);
+    assert_eq!(c.menu_path, Some(strings::MENU_LIBRARY));
+    assert_eq!(c.title, strings::CMD_LIBRARY_SHARPNESS_CHECK);
+    let bib = CommandEnv {
+        editor: false,
+        library: true,
+        catalog: true,
+        ..env(0, false)
+    };
+    assert!(!bus.is_enabled(cmd::LIBRARY_SHARPNESS_CHECK, &bib));
+    let an = CommandEnv {
+        sharpness_check: true,
+        ..bib
+    };
+    assert!(bus.is_enabled(cmd::LIBRARY_SHARPNESS_CHECK, &an));
+    // Nur in der Bibliothek.
+    assert!(!bus.is_enabled(
+        cmd::LIBRARY_SHARPNESS_CHECK,
+        &CommandEnv {
+            library: false,
+            editor: true,
+            ..an
+        }
+    ));
+    // Unter Lupe/Vergleich aus (Positivliste, Task 7).
+    for surface in [Overlay::Loupe { zoomed: false }, Overlay::Compare] {
+        assert!(!bus.is_enabled(cmd::LIBRARY_SHARPNESS_CHECK, &CommandEnv { surface, ..an }));
+    }
+}
+
+/// N11 Task 7: unter Lupe und Vergleich sind nur die Menuebefehle der
+/// Positivliste `MENU_UNDER_OVERLAY` an (`VIEW_EDITOR` nur unter der Lupe,
+/// mit `loupe_edit`); jeder andere Menuebefehl und jeder Plugin-Befehl ist
+/// aus. Die Zahl der Menuebefehle kommt aus der Registry, nicht aus einer
+/// festen Konstante.
+#[test]
+fn menue_unter_lupe_und_vergleich() {
+    let mut bus = CommandBus::builtin();
+    bus.register(plugin_befehl("x.foo")).unwrap();
+    let voll = CommandEnv {
+        editor: true,
+        library: true,
+        selection: 1,
+        editable: true,
+        mask_counts: [0; 2],
+        card: true,
+        export: true,
+        surface: Overlay::None,
+        loupe_target: true,
+        loupe_can_zoom: true,
+        loupe_1to1: true,
+        pair: true,
+        has_presets: true,
+        catalog: true,
+        loaded_preset: true,
+        batch_apply: true,
+        batch_undo: true,
+        move_lumen_folder: true,
+        loupe_edit: true,
+        sharpness_check: true,
+    };
+    let menue: Vec<&'static str> = bus
+        .commands()
+        .iter()
+        .filter(|c| c.menu_path.is_some())
+        .map(|c| c.id)
+        .collect();
+    assert!(menue.contains(&cmd::FILE_MOVE_LUMEN_FOLDER));
+    assert!(menue.contains(&cmd::LIBRARY_SHARPNESS_CHECK));
+    for id in MENU_UNDER_OVERLAY {
+        assert!(menue.contains(&id), "{id} ist ein Menuebefehl");
+    }
+    for surface in [Overlay::Loupe { zoomed: false }, Overlay::Compare] {
+        let e = CommandEnv { surface, ..voll };
+        for &id in &menue {
+            let erwartet = MENU_UNDER_OVERLAY.contains(&id)
+                && !(id == cmd::VIEW_EDITOR && surface == Overlay::Compare);
+            assert_eq!(bus.is_enabled(id, &e), erwartet, "{id} unter {surface:?}");
+        }
+        assert!(!bus.is_enabled("x.foo", &e), "Plugin unter {surface:?}");
+    }
+    let lupe = CommandEnv {
+        surface: Overlay::Loupe { zoomed: true },
+        ..voll
+    };
+    assert!(!bus.is_enabled(cmd::FILE_MOVE_LUMEN_FOLDER, &lupe));
+    // VIEW_EDITOR unter der Lupe ohne Sitzung: nur mit `loupe_edit`.
+    let ohne_bild = CommandEnv {
+        selection: 0,
+        ..lupe
+    };
+    assert!(!bus.is_enabled(
+        cmd::VIEW_EDITOR,
+        &CommandEnv {
+            loupe_edit: false,
+            ..ohne_bild
+        }
+    ));
+    assert!(bus.is_enabled(cmd::VIEW_EDITOR, &ohne_bild));
+    // Gegenprobe ohne Ebene.
+    for id in [cmd::VIEW_LIBRARY, cmd::FILE_OPEN, cmd::EDIT_UNDO] {
+        assert!(bus.is_enabled(id, &voll), "{id} ohne Ebene");
+    }
 }

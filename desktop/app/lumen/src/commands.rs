@@ -11,7 +11,11 @@
 //! 2. `needs_editable` (nur eingebaute Befehle, Ruling 14) braucht ein
 //!    bearbeitbares Bild; bei HE ist `selection = 1`, aber `editable = false`.
 //!    `builtin.import.card` braucht eine erkannte Karte (`CommandEnv::card`),
-//!    `builtin.file.export` ein exportierbares Ziel (`CommandEnv::export`, N8).
+//!    `builtin.file.export` ein exportierbares Ziel (`CommandEnv::export`, N8),
+//!    `builtin.file.move_lumen_folder` einen offenen Katalog ohne Wurzel aus
+//!    der Umgebung (`CommandEnv::move_lumen_folder`, N11),
+//!    `builtin.library.sharpness_check` einen Katalog ohne laufende
+//!    Schaerfe-Pruefung (`CommandEnv::sharpness_check`, N11).
 //! 3. Masken-Kontingent (nur eingebaute Add-Befehle, Spec „Tastenbelegung“):
 //!    aus, wenn die Art schon `max_count` Masken hat.
 //! 4. `enabled_when` ueber den Ausdrucks-Auswerter aus
@@ -115,7 +119,38 @@ pub struct CommandEnv {
     /// Eine Preset-Anwendung laesst sich zuruecknehmen (letzte
     /// `batch_undo_status`-Antwort, Ruling 18). Nicht Teil von `EvalEnv`.
     pub batch_undo: bool,
+    /// „Lumen-Ordner verschieben …“ moeglich (N11, Pre-Flight F8): Katalog
+    /// offen, keine Wurzel aus der Umgebung. Nicht Teil von `EvalEnv`.
+    pub move_lumen_folder: bool,
+    /// Die Lupe ist offen und ihr Bild erreichbar (`Reach::Ok`, dieselbe
+    /// Bedingung wie der Knopf `loupe-edit`): `builtin.view.editor` oeffnet
+    /// dann das Lupenbild (N11 Task 7). Nicht Teil von `EvalEnv`.
+    pub loupe_edit: bool,
+    /// „Bibliothek → Schärfe prüfen“ moeglich (N11 Task 10, Pre-Flight F8):
+    /// Katalog offen, Bilder in der Ansicht, kein Lauf und keine offene
+    /// Anfrage. Nicht Teil von `EvalEnv`.
+    pub sharpness_check: bool,
 }
+
+/// Menuebefehle, die unter Lupe und Vergleich (`Overlay::Loupe`/
+/// `Overlay::Compare`) an bleiben (N11 Task 7, Positivliste): die drei
+/// Reiter (Bibliothek/Marketplace schliessen die Ebene zuerst, Editor nur
+/// unter der Lupe und mit `loupe_edit`), Beenden, die Schaerfe-Anzeige,
+/// Hilfe/Info und zwei Einstellungen. Jeder andere Menuebefehl und jeder
+/// Plugin-Befehl ist dort aus, auch jeder spaeter hinzugefuegte.
+pub const MENU_UNDER_OVERLAY: [&str; 11] = [
+    cmd::VIEW_LIBRARY,
+    cmd::VIEW_MARKETPLACE,
+    cmd::VIEW_EDITOR,
+    cmd::FILE_QUIT,
+    cmd::LOUPE_SHARPNESS_SET_OFF,
+    cmd::LOUPE_SHARPNESS_SET_EDGES,
+    cmd::LOUPE_SHARPNESS_SET_HEATMAP,
+    cmd::HELP_SHORTCUTS,
+    cmd::HELP_ABOUT,
+    cmd::LIBRARY_TOGGLE_XMP_WRITE,
+    cmd::LIBRARY_AUTO_ADVANCE,
+];
 
 impl CommandEnv {
     /// Spalte der Art in `mask_counts` (Position in `MaskKind::ALL`).
@@ -185,7 +220,7 @@ impl CommandBus {
     pub fn builtin() -> Self {
         use CommandContext::{Editor, Global};
         // (id, Titel, Menue, Kontext, braucht Bild, braucht bearbeitbares Bild)
-        let tabelle: [Zeile; 53] = [
+        let tabelle: [Zeile; 54] = [
             (
                 cmd::FILE_OPEN,
                 strings::MENU_FILE_OPEN,
@@ -218,6 +253,17 @@ impl CommandBus {
             (
                 cmd::FILE_EXPORT,
                 strings::MENU_FILE_EXPORT,
+                Some(strings::MENU_FILE),
+                Global,
+                false,
+                false,
+            ),
+            // N11: „Datei → Lumen-Ordner verschieben …“; aus ohne offenen
+            // Katalog und bei Wurzeln aus der Umgebung
+            // (`CommandEnv::move_lumen_folder`).
+            (
+                cmd::FILE_MOVE_LUMEN_FOLDER,
+                strings::MENU_FILE_MOVE_LUMEN_FOLDER,
                 Some(strings::MENU_FILE),
                 Global,
                 false,
@@ -687,6 +733,11 @@ impl CommandBus {
             ),
             // N7 Task 14: Batch-Apply auf die Auswahl.
             (cmd::PRESETS_BATCH_APPLY, strings::CMD_PRESETS_BATCH_APPLY),
+            // N11 Task 10: Schaerfe der angezeigten Bilder pruefen.
+            (
+                cmd::LIBRARY_SHARPNESS_CHECK,
+                strings::CMD_LIBRARY_SHARPNESS_CHECK,
+            ),
         ] {
             bus.register(Command {
                 id,
@@ -900,6 +951,19 @@ impl CommandBus {
         if c.context == CommandContext::Library && !env.library {
             return false;
         }
+        // Lupe/Vergleich (N11 Task 7): nur die Positivliste der Menuebefehle;
+        // `VIEW_EDITOR` umgeht `MIT_BILD`, weil die Lupe auch ohne Sitzung in
+        // den Editor fuehrt (Lupenbild).
+        if matches!(env.surface, Overlay::Loupe { .. } | Overlay::Compare) {
+            if c.id == cmd::VIEW_EDITOR {
+                return matches!(env.surface, Overlay::Loupe { .. }) && env.loupe_edit;
+            }
+            if (c.menu_path.is_some() || matches!(c.source, CommandSource::Plugin(_)))
+                && !MENU_UNDER_OVERLAY.contains(&c.id)
+            {
+                return false;
+            }
+        }
         if c.source == CommandSource::Builtin && c.needs_editable && !env.editable {
             return false;
         }
@@ -922,6 +986,12 @@ impl CommandBus {
             return false;
         }
         if c.id == cmd::PRESETS_BATCH_UNDO && !env.batch_undo {
+            return false;
+        }
+        if c.id == cmd::FILE_MOVE_LUMEN_FOLDER && !env.move_lumen_folder {
+            return false;
+        }
+        if c.id == cmd::LIBRARY_SHARPNESS_CHECK && !env.sharpness_check {
             return false;
         }
         // Lupe (N7 Task 4): Oeffnen nur mit Ziel und ohne andere Ebene,

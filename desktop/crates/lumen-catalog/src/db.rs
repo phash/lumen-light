@@ -29,7 +29,7 @@ use rusqlite::{Connection, OpenFlags, params};
 use crate::OpenError;
 
 /// Schema-Version, die dieser Stand kennt (`PRAGMA user_version`).
-pub const KNOWN_VERSION: u32 = 3;
+pub const KNOWN_VERSION: u32 = 4;
 /// `PRAGMA application_id` = „LUMN“.
 pub const APPLICATION_ID: i32 = 0x4C55_4D4E;
 /// Migrationen `(Zielversion, SQL)`, aufsteigend und lueckenlos ab 1.
@@ -39,6 +39,8 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
     (2, include_str!("../migrations/002_presets.sql")),
     // N9: Herkunft heruntergeladener/veroeffentlichter Presets.
     (3, include_str!("../migrations/003_marketplace.sql")),
+    // N11: Urteil des Schaerfe-Checks je Bild.
+    (4, include_str!("../migrations/004_sharpness.sql")),
 ];
 /// So viele Sicherungen bleiben in `backups/`.
 pub const BACKUPS_KEPT: usize = 3;
@@ -57,6 +59,16 @@ const RESTORE_TMP: &str = "catalog.sqlite.restore-tmp";
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 const MS_PER_DAY: i64 = 86_400_000;
+
+/// Wie der Katalog geoeffnet wird (N11, Spec „Lumen-Ordner“).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenMode {
+    /// Fehlt `catalog.sqlite`, wird er angelegt (samt Ordner).
+    CreateIfMissing,
+    /// Fehlt `catalog.sqlite`, meldet das Oeffnen `OpenError::Missing`,
+    /// ohne irgendetwas anzulegen (kein Ordner, keine Sperre, kein Cache).
+    MustExist,
+}
 
 /// Ablage des Katalogs (A4): `data_dir` = `app_dirs::data_dir()`,
 /// `cache_dir` = `app_dirs::cache_dir()`.
@@ -166,6 +178,43 @@ enum Header {
         user_version: u32,
         application_id: i32,
     },
+}
+
+/// Was in einer `catalog.sqlite` steht, ohne sie zu oeffnen (N11, Ordner-
+/// pruefung): nur der 100-Byte-Kopf, verglichen mit `KNOWN_VERSION`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogProbe {
+    /// Datei gibt es nicht.
+    Missing,
+    /// Lumen-Katalog, gleich alt oder aelter (wird beim Oeffnen migriert).
+    Lumen { user_version: u32 },
+    /// Lumen-Katalog einer neueren Version.
+    Newer { found: u32 },
+    /// Keine Lumen-Datei (andere `application_id`, kein SQLite, leer oder
+    /// nicht lesbar).
+    Foreign,
+}
+
+/// Kopf von `path` lesen und einordnen (siehe `CatalogProbe`).
+pub fn probe_catalog(path: &Path) -> CatalogProbe {
+    match read_header(path) {
+        Ok(Header::Missing) => CatalogProbe::Missing,
+        Ok(Header::Sqlite {
+            user_version,
+            application_id,
+        }) if application_id == APPLICATION_ID => {
+            if user_version > KNOWN_VERSION {
+                CatalogProbe::Newer {
+                    found: user_version,
+                }
+            } else {
+                CatalogProbe::Lumen { user_version }
+            }
+        }
+        Ok(Header::Empty | Header::NotSqlite | Header::Sqlite { .. }) | Err(_) => {
+            CatalogProbe::Foreign
+        }
+    }
 }
 
 fn read_header(path: &Path) -> Result<Header, OpenError> {

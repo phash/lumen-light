@@ -21,15 +21,17 @@ use lumen_catalog::query::LibraryQuery;
 use lumen_catalog::xmp::LabelLang;
 use lumen_catalog::{
     CardId, CardImportPlan, Catalog, CatalogEvent, EditVersion, FolderId, ImageId, JobId,
-    MarketplacePreset, OwnRemote, OwnWrites, PresetId, PresetOrigin, ReconcileReason,
+    MarketplacePreset, OpenMode, OwnRemote, OwnWrites, PresetId, PresetOrigin, ReconcileReason,
     RenderedThumb, ThumbScope,
 };
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
+use lumen_core::library::sharpness::SharpnessRecord;
 use lumen_core::presets::PresetBody;
 use lumen_core::profile_groups::GroupSet;
 use lumen_core::sched::CpuBudget;
 use lumen_sidecar::DiskState;
+use lumen_sidecar::app_dirs::StorageRoots;
 
 /// Die `Catalog`-Methoden der Tasks 4–10 (N7: Presets, Revision am
 /// `upsert_edit`) mit identischen Signaturen, plus `poll`. Testhaken (`__*`) gehoeren nicht dazu.
@@ -42,6 +44,11 @@ pub trait CatalogPort {
     fn query(&self, q: LibraryQuery, generation: u64);
     fn fetch_rows(&self, ids: Vec<ImageId>, generation: u64);
     fn set_meta(&self, ids: Vec<ImageId>, patch: ImageMetaPatch, req: u64);
+    /// N11 Schaerfe-Check: Bilder ohne gueltiges Urteil (Lese-Thread) →
+    /// `CatalogEvent::SharpnessCandidates`.
+    fn sharpness_candidates(&self, ids: Vec<ImageId>, req: u64);
+    /// N11: Urteil speichern → `ImagesChanged(vec![id])`, Fehler → `Error`.
+    fn set_sharpness(&self, id: ImageId, rec: SharpnessRecord);
     /// N7: `expected_revision` = Revision beim Oeffnen bzw. letzten
     /// Speichern (`None` = keine Zeile); falsch → `EditConflict`,
     /// Writer-Fehler → `Error` + `EditFailed` (Task 10 Fix-Runde 2).
@@ -115,6 +122,31 @@ pub trait CatalogPort {
     fn poll(&self) -> Vec<CatalogEvent>;
 }
 
+/// Oeffnet einen Katalog in gegebenen Wurzeln (N11): beim Start mit
+/// `AwaitFolder`, bei „Erneut versuchen“ und nach der Ordnerwahl. Echt:
+/// `SystemCatalogOpener`, Tests: `tests/common/fake_catalog::FakeCatalogOpener`.
+pub trait CatalogOpener {
+    /// Asynchron wie `Catalog::open_with_mode`; Ergebnis per `poll`.
+    fn open(&self, roots: &StorageRoots, mode: OpenMode) -> Box<dyn CatalogPort>;
+}
+
+/// `lumen_catalog::Catalog::open_with_mode`, weckt `ctx` bei Ereignissen.
+pub struct SystemCatalogOpener {
+    pub ctx: egui::Context,
+}
+
+impl CatalogOpener for SystemCatalogOpener {
+    fn open(&self, roots: &StorageRoots, mode: OpenMode) -> Box<dyn CatalogPort> {
+        let paths = lumen_catalog::CatalogPaths {
+            data_dir: roots.data_dir.clone(),
+            cache_dir: roots.cache_dir.clone(),
+        };
+        let ctx = self.ctx.clone();
+        let notify: lumen_catalog::Notify = Arc::new(move || ctx.request_repaint());
+        Box::new(Catalog::open_with_mode(paths, mode, notify))
+    }
+}
+
 impl CatalogPort for Catalog {
     fn load_edit(&self, id: ImageId, req: u64) {
         Catalog::load_edit(self, id, req);
@@ -136,6 +168,12 @@ impl CatalogPort for Catalog {
     }
     fn set_meta(&self, ids: Vec<ImageId>, patch: ImageMetaPatch, req: u64) {
         Catalog::set_meta(self, ids, patch, req);
+    }
+    fn sharpness_candidates(&self, ids: Vec<ImageId>, req: u64) {
+        Catalog::sharpness_candidates(self, ids, req);
+    }
+    fn set_sharpness(&self, id: ImageId, rec: SharpnessRecord) {
+        Catalog::set_sharpness(self, id, rec);
     }
     fn upsert_edit(
         &self,

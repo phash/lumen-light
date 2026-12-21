@@ -117,6 +117,10 @@ pub enum IoJob {
     },
     /// YAML-Profil begrenzt lesen und pruefen (N7 Task 13, `read_profile`).
     ReadProfile { path: PathBuf },
+    /// Datenordner (Ausweichordner der Begleitdateien) ab jetzt setzen (N11):
+    /// nach `CatalogEvent::Opened`, wenn der Start ihn zurueckhielt
+    /// (`AwaitFolder`, `Open(MustExist)`). Kein Ergebnis.
+    SetDataDir(PathBuf),
     /// Testhaken: Panik im Thread (kein Ergebnis).
     #[doc(hidden)]
     __Panic,
@@ -213,7 +217,7 @@ impl IoJob {
                     retry: true,
                 },
             },
-            IoJob::__Panic | IoJob::__Stop => return None,
+            IoJob::SetDataDir(_) | IoJob::__Panic | IoJob::__Stop => return None,
         })
     }
 }
@@ -654,6 +658,7 @@ fn ausfuehren(job: IoJob, store: &mut SidecarStore, data_dir: Option<&Path>) -> 
         }
         IoJob::__Panic => panic!("lumen-io: Testhaken-Panik"),
         IoJob::__Stop => unreachable!("__Stop wird in der Schleife behandelt"),
+        IoJob::SetDataDir(_) => unreachable!("SetDataDir wird in `einzeln` behandelt"),
     }
 }
 
@@ -713,12 +718,17 @@ fn dauerhaft_fremd(e: &std::io::Error) -> bool {
 fn einzeln(
     job: IoJob,
     store: &mut SidecarStore,
-    data_dir: &Option<PathBuf>,
+    data_dir: &mut Option<PathBuf>,
     results: &Sender<IoResult>,
     waker: &Waker,
 ) -> bool {
     if matches!(job, IoJob::__Stop) {
         return false;
+    }
+    if let IoJob::SetDataDir(d) = job {
+        *data_dir = Some(d);
+        *store = SidecarStore::new(data_dir.clone());
+        return true;
     }
     let ersatz = job.panic_result();
     let r = catch_unwind(AssertUnwindSafe(|| {
@@ -777,6 +787,7 @@ impl IoWorker {
         let handle = std::thread::Builder::new()
             .name("lumen-io".to_owned())
             .spawn(move || {
+                let mut data_dir = data_dir;
                 let mut store = SidecarStore::new(data_dir.clone());
                 let mut eilig = VecDeque::new();
                 let mut hinten = VecDeque::new();
@@ -802,12 +813,12 @@ impl IoWorker {
                         }
                         hinten = rest;
                         for v in vorher {
-                            if !einzeln(v, &mut store, &data_dir, &results, &waker) {
+                            if !einzeln(v, &mut store, &mut data_dir, &results, &waker) {
                                 return;
                             }
                         }
                     }
-                    if !einzeln(job, &mut store, &data_dir, &results, &waker) {
+                    if !einzeln(job, &mut store, &mut data_dir, &results, &waker) {
                         return;
                     }
                 }

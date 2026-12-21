@@ -414,3 +414,189 @@ fn update_und_onboarding_unbekannte_schluessel_bleiben() {
     assert!(text.contains("seite = 2"), "{text}");
     assert!(text.contains("check = false"), "{text}");
 }
+
+// N11: `[storage]` (Spec „Lumen-Ordner“).
+
+#[test]
+fn storage_dir_rundreise() {
+    let dir = TempDir::new("settings-storage");
+    let p = dir.join("settings.toml");
+    let lumen_dir = dir.join("Lumen");
+    let alt = dir.join("Alt");
+    let alt_cache = dir.join("Alt").join("cache");
+    // TOML-Literal-Strings ('...') kennen keine Escapes: Windows-Pfade bleiben heil.
+    std::fs::write(
+        &p,
+        format!(
+            "[storage]\ndir = '{}'\nmoved_from = '{}'\nmoved_from_cache = '{}'\nzukunft = 3\n",
+            lumen_dir.display(),
+            alt.display(),
+            alt_cache.display()
+        ),
+    )
+    .unwrap();
+    let (s, w) = Settings::load(Some(&p));
+    assert_eq!(w, None);
+    assert_eq!(s.storage.dir.as_deref(), Some(lumen_dir.as_path()));
+    assert_eq!(s.storage.moved_from.as_deref(), Some(alt.as_path()));
+    assert_eq!(
+        s.storage.moved_from_cache.as_deref(),
+        Some(alt_cache.as_path())
+    );
+    let text = s.to_toml();
+    assert!(text.contains("[storage]"), "{text}");
+    assert!(text.contains("zukunft = 3"), "{text}");
+    std::fs::write(&p, &text).unwrap();
+    let (s2, w2) = Settings::load(Some(&p));
+    assert_eq!(w2, None);
+    assert_eq!(s2, s);
+}
+
+#[test]
+fn storage_dir_relativ_ist_fehler() {
+    let dir = TempDir::new("settings-storage-rel");
+    let p = dir.join("settings.toml");
+    std::fs::write(&p, "[storage]\ndir = \"rel\"\n").unwrap();
+    let (s, w) = Settings::load(Some(&p));
+    let w = w.expect("Warnung erwartet");
+    assert!(w.contains("storage.dir: absoluter Pfad erwartet"), "{w}");
+    assert_eq!(s.storage.dir, None);
+}
+
+#[test]
+fn leere_storage_tabelle_wird_nicht_geschrieben() {
+    let (s, _) = Settings::load(None);
+    assert_eq!(s.storage.dir, None);
+    let text = s.to_toml();
+    assert!(!text.contains("[storage]"), "{text}");
+    // Leere Tabelle in der Datei wird ebenfalls nicht zurueckgeschrieben.
+    let dir = TempDir::new("settings-storage-leer");
+    let p = dir.join("settings.toml");
+    std::fs::write(&p, "[storage]\n").unwrap();
+    let (s, w) = Settings::load(Some(&p));
+    assert_eq!(w, None);
+    assert!(!s.to_toml().contains("[storage]"));
+}
+
+#[test]
+fn filter_schaerfe_persistiert() {
+    use lumen_core::library::sharpness::SharpnessFilter;
+
+    let dir = TempDir::new("settings-schaerfe");
+    let p = dir.join("settings.toml");
+    std::fs::write(&p, "[library.filter]\nsharpness = \"unsharp\"\n").unwrap();
+    let (mut s, w) = Settings::load(Some(&p));
+    assert_eq!(w, None);
+    assert_eq!(s.library.filter.sharpness, SharpnessFilter::Unsharp);
+    assert!(s.library.filter.is_active());
+
+    // Rundreise: Schluessel `sharpness` unter `[library.filter]`.
+    let text = s.to_toml();
+    let t: toml::Table = text.parse().unwrap();
+    assert_eq!(
+        t["library"]["filter"]["sharpness"].as_str(),
+        Some("unsharp"),
+        "{text}"
+    );
+    std::fs::write(&p, &text).unwrap();
+    let (s2, _) = Settings::load(Some(&p));
+    assert_eq!(s2, s);
+
+    // „alle“ = Schluessel fehlt.
+    s.library.filter.sharpness = SharpnessFilter::All;
+    let text = s.to_toml();
+    let t: toml::Table = text.parse().unwrap();
+    let fehlt = t
+        .get("library")
+        .and_then(|l| l.get("filter"))
+        .and_then(|f| f.get("sharpness"))
+        .is_none();
+    assert!(fehlt, "{text}");
+
+    // Unbekannter Wert faellt still auf „alle“.
+    std::fs::write(&p, "[library.filter]\nsharpness = \"blurry\"\n").unwrap();
+    let (s3, w3) = Settings::load(Some(&p));
+    assert_eq!(w3, None);
+    assert_eq!(s3.library.filter.sharpness, SharpnessFilter::All);
+}
+
+// Final-Review storage-2: `[storage]` ueberlebt eine defekte oder
+// unlesbare Datei (nachsichtig bzw. aus `settings.toml.bak`).
+
+#[test]
+fn storage_bleibt_bei_anderem_defekten_schluessel() {
+    let dir = TempDir::new("settings-storage-nachsichtig");
+    let p = dir.join("settings.toml");
+    let lumen_dir = dir.join("Lumen");
+    std::fs::write(
+        &p,
+        format!(
+            "single_key_shortcuts = 3\n[storage]\ndir = '{}'\nmoved_from = 7\n",
+            lumen_dir.display()
+        ),
+    )
+    .unwrap();
+    let (s, w, beschreibbar) = Settings::load_checked(Some(&p));
+    assert!(w.is_some(), "Warnung erwartet");
+    assert!(beschreibbar);
+    assert_eq!(s.storage.dir.as_deref(), Some(lumen_dir.as_path()));
+    assert_eq!(s.storage.moved_from, None);
+    assert!(s.single_key_shortcuts, "Rest Standard");
+}
+
+#[test]
+fn storage_aus_bak_wenn_kein_toml() {
+    let dir = TempDir::new("settings-storage-bak");
+    let p = dir.join("settings.toml");
+    let lumen_dir = dir.join("Lumen");
+    std::fs::write(&p, "das ist [kein toml").unwrap();
+    std::fs::write(
+        lumen::settings::backup_path(&p),
+        format!("[storage]\ndir = '{}'\n", lumen_dir.display()),
+    )
+    .unwrap();
+    let (s, w, _) = Settings::load_checked(Some(&p));
+    assert!(w.is_some());
+    assert_eq!(s.storage.dir.as_deref(), Some(lumen_dir.as_path()));
+    // Ohne `.bak`: leer.
+    std::fs::remove_file(lumen::settings::backup_path(&p)).unwrap();
+    let (s, _, _) = Settings::load_checked(Some(&p));
+    assert_eq!(s.storage.dir, None);
+}
+
+#[test]
+fn storage_aus_bak_wenn_unlesbar() {
+    let dir = TempDir::new("settings-storage-unlesbar");
+    let p = dir.join("settings.toml");
+    // Ein Ordner statt der Datei: nicht lesbar (auch unter Windows und root).
+    std::fs::create_dir_all(&p).unwrap();
+    let lumen_dir = dir.join("Lumen");
+    std::fs::write(
+        lumen::settings::backup_path(&p),
+        format!("[storage]\ndir = '{}'\n", lumen_dir.display()),
+    )
+    .unwrap();
+    let (s, w, beschreibbar) = Settings::load_checked(Some(&p));
+    assert!(w.is_some());
+    assert!(!beschreibbar);
+    assert_eq!(s.storage.dir.as_deref(), Some(lumen_dir.as_path()));
+}
+
+/// Final-Review storage-4: der Katalog-Crate kennt die Einstellungsdateien
+/// beim Namen (Zielpruefung im Konfigordner); beide Seiten bleiben gleich.
+#[test]
+fn konfigdateien_wie_settings() {
+    let p = std::path::Path::new("/x").join(lumen::settings::FILE_NAME);
+    assert_eq!(
+        lumen_catalog::lumen_dir::CONFIG_FILES,
+        [
+            lumen::settings::FILE_NAME.to_owned(),
+            lumen::settings::backup_path(&p)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        ]
+        .map(|s| Box::leak(s.into_boxed_str()) as &str)
+    );
+}

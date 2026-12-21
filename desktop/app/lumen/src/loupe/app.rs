@@ -832,6 +832,38 @@ impl<R: Renderer> LumenApp<R> {
         }
     }
 
+    /// „Bearbeiten“ ist moeglich (Knopf `loupe-edit`, Reiter/Menue
+    /// „Editor“, N11 Task 7): Lupe offen und ihr Bild erreichbar.
+    pub(crate) fn loupe_can_edit(&self) -> bool {
+        self.loupe
+            .as_ref()
+            .is_some_and(|v| matches!(v.reach, Reach::Ok { .. }))
+    }
+
+    /// Eine Lupe der Bibliothek (nicht aus dem Editor) zeigt das Bild der
+    /// Editor-Sitzung: Reiter/Menue „Editor“ kehrt dann per `set_view` in die
+    /// Sitzung zurueck (N11 Task 7), statt das Bild neu zu oeffnen.
+    pub(crate) fn loupe_on_session_image(&self) -> bool {
+        let Some(v) = self.loupe.as_ref() else {
+            return false;
+        };
+        v.opened_from != OpenedFrom::Editor
+            && self.session.as_ref().and_then(|s| s.image_id) == Some(ImageId(v.state.current))
+    }
+
+    /// Lupe bzw. Vergleich verlassen und in die Ansicht `v` wechseln (Reiter
+    /// oder Menue „Bibliothek“/„Marketplace“, N11 Task 7). Fokus wie beim
+    /// Schliessen nur fuer die Bibliothek; eine Lupe aus dem Editor baut die
+    /// alte Editor-GPU nicht wieder auf (`zurueck = false`, das macht beim
+    /// naechsten Betreten `EnterEditor`) und landet in der Bibliothek auf dem
+    /// Bild der Sitzung (`set_view`).
+    pub(super) fn leave_overlay_for(&mut self, v: crate::view::View) {
+        let focus = v == crate::view::View::Library;
+        self.close_loupe_with(focus, false);
+        self.close_compare(focus);
+        self.set_view(v);
+    }
+
     /// Der Editor hat den Stand von `id` neu geladen (`apply_reload`): eine
     /// aus dem Editor geoeffnete Lupe zeigt ihn (Fix-Runde 1, Minor); der
     /// Render folgt ueber den geaenderten Stand.
@@ -2286,8 +2318,9 @@ impl<R: Renderer> LumenApp<R> {
         self.open_loupe(id, from);
     }
 
-    /// Zeichnet die Lupe (nur `ui()`).
-    pub(super) fn draw_loupe(&mut self, ctx: &egui::Context) {
+    /// Zeichnet die Lupe (nur `ui()`) als Bereich unter Menueleiste und
+    /// Reitern (N11).
+    pub(super) fn draw_loupe(&mut self, ui: &mut egui::Ui) {
         let Some(v) = self.loupe.as_ref() else {
             self.loupe_zoom_drawn = None;
             return;
@@ -2342,10 +2375,11 @@ impl<R: Renderer> LumenApp<R> {
             overlay,
         };
         let mut swipe = v.swipe;
-        let out = loupe_ui::show(ctx, &model, &mut self.loupe_picker, &mut swipe);
+        // Flaeche des Bereichs (Rest unter Menueleiste und Reitern).
+        let rect = ui.available_rect_before_wrap();
+        let out = loupe_ui::show(ui, &model, &mut self.loupe_picker, &mut swipe);
         // Lupengroesse in Geraetepixeln (Vorschaubild aus dem Cache).
-        let ppp = ctx.pixels_per_point();
-        let rect = ctx.content_rect();
+        let ppp = ui.ctx().pixels_per_point();
         self.loupe_px = (rect.width().max(rect.height()) * ppp) as u32;
         self.loupe_zoom_drawn = out.drawn;
         self.loupe_sharp_drawn = out.overlay_drawn;
@@ -2455,6 +2489,7 @@ impl<R: Renderer> LumenApp<R> {
                         self.rebuild_editor_gpu();
                     }
                     LoupeReq::FromEditor => self.loupe_from_editor(),
+                    LoupeReq::LeaveFor(v) => self.leave_overlay_for(v),
                     LoupeReq::CompareOpen(t) => self.open_compare(t),
                     LoupeReq::CompareAction(a) => self.on_compare_action(a),
                 }

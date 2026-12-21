@@ -36,7 +36,7 @@ Meilenstein-Specs und dem Workspace selbst (`desktop/Cargo.toml`, `desktop/deny.
 | Windows-Prüfung | Cross-Build auf testbox mit `cargo-xwin` (`desktop/scripts/build-windows.sh`), Funktionstest in einer Windows-11-VM über `tb-win`. Die VM hat keine GPU, wgpu läuft dort über DX12-WARP: das taugt für Funktion, nicht für Leistung |
 | Leistungs-Gates | `lumen-bench --gate testbox\|reference`; Grenzen werden nicht gelockert. Serien nur auf ruhiger testbox (`scripts/ruhige-testbox.sh`) |
 | Testdaten | RAW-Korpus auf testbox unter `/srv/tbdata/archive/work/lumen-raw-samples`; mit `LUMEN_REQUIRE_FIXTURES=1` sind fehlende Fixtures ein Fehler |
-| Paketierung | Noch offen (N10). Geplant: AppImage, AUR-PKGBUILD, `.deb`; Windows-NSIS-Installer, unsigniert in v1 |
+| Paketierung | Seit N10: AppImage, PKGBUILD (`lumen-bin`), `.deb`; Windows-NSIS-Installer, unsigniert in v1, seit N11 „Nur für mich“ oder „Für alle“ |
 
 ## 2.3 Lizenzpolitik
 

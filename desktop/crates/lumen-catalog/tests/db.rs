@@ -4,12 +4,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use lumen_catalog::OpenError;
 use lumen_catalog::db::{
     APPLICATION_ID, BACKUPS_KEPT, CatalogLock, CatalogPaths, KNOWN_VERSION, MIGRATIONS, close,
     latest_backup, mark_clean, open_db, open_db_with, open_reader, quarantine_and_recreate,
     restore_backup,
 };
+use lumen_catalog::{OpenError, OpenMode};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 
@@ -154,8 +154,8 @@ fn neuer_katalog_schema_snapshot() {
         .collect();
     insta::assert_snapshot!(zeilen.join("\n"));
 
-    assert_eq!(KNOWN_VERSION, 3);
-    assert_eq!(user_version(&conn), 3);
+    assert_eq!(KNOWN_VERSION, 4);
+    assert_eq!(user_version(&conn), 4);
     let app: i32 = conn
         .pragma_query_value(None, "application_id", |r| r.get(0))
         .unwrap();
@@ -508,7 +508,7 @@ fn taegliche_sicherung_beim_beenden() {
     close(neu(&paths), &paths, T0);
     assert_eq!(
         sicherungen(&paths),
-        vec![paths.backups().join("catalog-v3-20261206-120000.sqlite")]
+        vec![paths.backups().join("catalog-v4-20261206-120000.sqlite")]
     );
     let sicherung = Connection::open(&sicherungen(&paths)[0]).unwrap();
     assert_eq!(meta(&sicherung, "clean_shutdown").unwrap(), "1");
@@ -526,7 +526,7 @@ fn taegliche_sicherung_beim_beenden() {
     }
     assert_eq!(
         latest_backup(&paths).unwrap(),
-        paths.backups().join("catalog-v3-20261210-160000.sqlite")
+        paths.backups().join("catalog-v4-20261210-160000.sqlite")
     );
 }
 
@@ -849,4 +849,78 @@ fn neuer_katalog_ignoriert_alte_wal() {
         .query_row("PRAGMA quick_check", [], |r| r.get(0))
         .unwrap();
     assert_eq!(ok, "ok");
+}
+
+// --- N11: Oeffnen ohne Anlegen (`OpenMode::MustExist`) -----------------------
+
+/// Wartet auf `Opened` bzw. `OpenFailed` eines `Catalog`.
+fn oeffnen_ergebnis(cat: &lumen_catalog::Catalog) -> Result<(), OpenError> {
+    let ende = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        for ev in cat.poll() {
+            match ev {
+                lumen_catalog::CatalogEvent::Opened(_) => return Ok(()),
+                lumen_catalog::CatalogEvent::OpenFailed(e) => return Err(e),
+                _ => {}
+            }
+        }
+        assert!(std::time::Instant::now() < ende, "kein Oeffnen-Ergebnis");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+fn still() -> lumen_catalog::Notify {
+    std::sync::Arc::new(|| {})
+}
+
+#[test]
+fn must_exist_fehlender_ordner_legt_nichts_an() {
+    let t = TempDir::new("must-fehlt");
+    let paths = t.paths();
+    let cat = lumen_catalog::Catalog::open_with_mode(paths.clone(), OpenMode::MustExist, still());
+    let err = oeffnen_ergebnis(&cat).unwrap_err();
+    assert_eq!(
+        err,
+        OpenError::Missing {
+            dir: paths.data_dir.clone()
+        }
+    );
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "Lumen-Ordner nicht erreichbar: {}",
+            paths.data_dir.display()
+        )
+    );
+    cat.shutdown();
+    assert!(!paths.data_dir.exists(), "data_dir angelegt");
+    assert!(!paths.cache_dir.exists(), "cache_dir angelegt");
+}
+
+#[test]
+fn must_exist_leerer_ordner_bleibt_leer() {
+    let t = TempDir::new("must-leer");
+    let paths = t.paths();
+    std::fs::create_dir_all(&paths.data_dir).unwrap();
+    let cat = lumen_catalog::Catalog::open_with_mode(paths.clone(), OpenMode::MustExist, still());
+    let err = oeffnen_ergebnis(&cat).unwrap_err();
+    assert!(matches!(err, OpenError::Missing { .. }), "{err:?}");
+    cat.shutdown();
+    assert!(!paths.lock().exists(), "catalog.lock angelegt");
+    let inhalt: Vec<_> = std::fs::read_dir(&paths.data_dir).unwrap().collect();
+    assert!(inhalt.is_empty(), "data_dir nicht leer: {inhalt:?}");
+    assert!(!paths.cache_dir.exists(), "cache_dir angelegt");
+}
+
+#[test]
+fn must_exist_oeffnet_vorhandenen() {
+    let t = TempDir::new("must-da");
+    let paths = t.paths();
+    let erst =
+        lumen_catalog::Catalog::open_with_mode(paths.clone(), OpenMode::CreateIfMissing, still());
+    oeffnen_ergebnis(&erst).unwrap();
+    erst.shutdown();
+    let cat = lumen_catalog::Catalog::open_with_mode(paths.clone(), OpenMode::MustExist, still());
+    oeffnen_ergebnis(&cat).unwrap();
+    cat.shutdown();
 }

@@ -42,7 +42,7 @@ use crate::import::ask;
 use crate::jobs::Jobs;
 use crate::reconcile::ReconcileReq;
 use crate::sidecar_sync::SidecarTask;
-use crate::walk::{Candidate, in_export_dir, is_candidate};
+use crate::walk::{Candidate, in_export_dir, in_own_dir, is_candidate};
 use crate::writer::{CatalogCmd, now_ms};
 
 /// Entprellung (Spec: 750 ms).
@@ -315,11 +315,12 @@ fn on_events(jobs: &Arc<Jobs>, st: &State, events: Vec<DebouncedEvent>) {
             trees.extend(roots_of(st, &ev.paths));
             continue;
         }
-        // Exporte neben dem Original (N8 I1): nie abgleichen.
+        // Exporte neben dem Original (N8 I1) und der eigene Lumen-Ordner
+        // (Final-Review storage-1): nie abgleichen.
         let paths: Vec<PathBuf> = ev
             .paths
             .iter()
-            .filter(|p| !in_export(st, p))
+            .filter(|p| !in_export(st, p) && !in_own_dir(p, &jobs.own_dirs))
             .cloned()
             .collect();
         if paths.is_empty() {

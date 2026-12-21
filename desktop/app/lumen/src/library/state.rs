@@ -112,6 +112,9 @@ enum ErrSource {
 /// Stand des Katalogs aus Sicht der App.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CatalogPhase {
+    /// Erster Start (N11, `AwaitFolder`): noch kein Katalog, bis der
+    /// Lumen-Ordner feststeht; Platzhalter statt Fehlerseite.
+    AwaitFolder,
     /// Bis `Opened`/`OpenFailed` (auch nach `restore_backup`/`recreate`).
     Loading,
     Open,
@@ -382,6 +385,12 @@ impl<T> LibraryState<T> {
         self.reset_catalog_state();
     }
 
+    /// Start ohne Katalog (N11, `AwaitFolder`): Platzhalter, bis die App den
+    /// Katalog im festgelegten Lumen-Ordner oeffnet (dann `set_loading`).
+    pub fn set_await_folder(&mut self) {
+        self.phase = CatalogPhase::AwaitFolder;
+    }
+
     fn reset_catalog_state(&mut self) {
         self.rows = RowCache::new();
         self.textures = TextureLru::new();
@@ -460,6 +469,11 @@ impl<T> LibraryState<T> {
     }
 
     /// `lumen-thumb-io` starten (nach `Opened`, einmal).
+    /// Laeuft `lumen-thumb-io` (N11 Testhaken)?
+    pub fn thumb_io_started(&self) -> bool {
+        self.thumb_io.is_some()
+    }
+
     pub fn start_thumb_io(&mut self, db: PathBuf, waker: Waker) {
         if self.thumb_io.is_none() {
             self.thumb_io = Some(ThumbIo::new(db, waker));

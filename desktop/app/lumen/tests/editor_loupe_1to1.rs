@@ -347,6 +347,27 @@ fn esc_kehrt_in_editor_zurueck() {
     assert_eq!(t.l.a().state().adjustments.exposure, 0.0);
 }
 
+/// N11 Task 7: Reiter Bibliothek bei einer Lupe aus dem Editor schliesst
+/// die Lupe und landet auf dem Bild der Sitzung (auch nach Blaettern).
+#[test]
+fn reiter_bibliothek_aus_editor_lupe() {
+    let mut t = aufbau("t7-reiter-bib", 2, true);
+    t.l.oeffne_editor(1);
+    t.l.laufen(2);
+    t.l.app().dispatch(cmd::VIEW_LOUPE_1TO1);
+    t.l.laufen(2);
+    assert!(t.lupe_offen());
+    t.l.app().dispatch(cmd::LOUPE_NEXT);
+    t.l.laufen(2);
+    assert_eq!(t.l.a().loupe().unwrap().state.current, 2);
+    t.l.klick_id(ids::VIEW_LIBRARY);
+    t.l.laufen(3);
+    assert!(!t.lupe_offen(), "Lupe zu");
+    assert_eq!(t.l.a().view(), MainView::Library);
+    assert_eq!(t.l.a().library().active(), Some(ImageId(1)), "Sitzungsbild");
+    assert_eq!(t.l.a().session().and_then(|s| s.image_id), Some(ImageId(1)));
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Schliessen {
     Esc,

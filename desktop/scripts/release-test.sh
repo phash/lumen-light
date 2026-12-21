@@ -259,6 +259,20 @@ for boese in "../evil" "sub/evil" ".versteckt"; do
     rm -rf "$TMP/pub-name" "$TMP/pub-name.git"
 done
 
+# --- VM-Skripte mit CRLF (N11 Task 13): win_check_crlf
+printf '@echo off\r\ncall :x\r\n:x\r\nexit /b 0\r\n' >"$TMP/crlf.bat"
+printf '@echo off\ncall :x\n:x\nexit /b 0\n' >"$TMP/lf.bat"
+printf '@echo off\r\n\ncall :x\r\n' >"$TMP/leer-lf.bat"
+printf '@echo off\r\nexit /b 0' >"$TMP/ohne-ende.bat"
+win_check_crlf "$TMP/crlf.bat" 2>/dev/null && ok "CRLF-Datei gilt" || fail "CRLF-Datei gilt"
+win_check_crlf "$TMP/lf.bat" 2>/dev/null && fail "LF-Datei abgelehnt" || ok "LF-Datei abgelehnt"
+win_check_crlf "$TMP/leer-lf.bat" 2>/dev/null && fail "leere LF-Zeile abgelehnt" || ok "leere LF-Zeile abgelehnt"
+win_check_crlf "$TMP/ohne-ende.bat" 2>/dev/null && fail "letzte Zeile ohne CRLF abgelehnt" || ok "letzte Zeile ohne CRLF abgelehnt"
+win_check_crlf "$TMP/fehlt.bat" 2>/dev/null && fail "fehlende Datei abgelehnt" || ok "fehlende Datei abgelehnt"
+for b in "$_RC_DESKTOP"/.win-test*/oem/install.bat; do
+    win_check_crlf "$b" && ok "CRLF ${b#"$_RC_DESKTOP"/}" || fail "CRLF ${b#"$_RC_DESKTOP"/}"
+done
+
 echo "== $OK ok, $FAIL FAIL"
 [[ "${RELEASE_TEST_KEEP_EXAMPLE:-}" ]] && cp "$TMP/beispiel-releases.json" "$RELEASE_TEST_KEEP_EXAMPLE"
 [[ "$FAIL" == 0 ]]

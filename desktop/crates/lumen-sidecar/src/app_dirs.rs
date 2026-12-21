@@ -7,9 +7,90 @@
 //!
 //! `LUMEN_DATA_DIR`, `LUMEN_CONFIG_DIR` bzw. `LUMEN_CACHE_DIR` (gesetzt und
 //! nicht leer) ersetzen das Ergebnis vollstaendig, auch unter Windows (Tests).
+//!
+//! N11 (Spec „Lumen-Ordner“): die App loest Daten- und Cache-Wurzel genau
+//! einmal ueber `storage_roots` auf. Je Wurzel gilt Env > `[storage] dir`
+//! (Daten = `dir`, Cache = `dir/cache`) > Plattform. `data_dir()`/`cache_dir()`
+//! bleiben fuer Diagnose und Selbsttest (dort entscheidet die Env-Variable).
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+
+/// Unterordner des Lumen-Ordners fuer den Vorschaubild-Cache.
+pub const CACHE_SUBDIR: &str = "cache";
+
+/// Woher eine Wurzel stammt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootSource {
+    /// `LUMEN_DATA_DIR` bzw. `LUMEN_CACHE_DIR`.
+    Env,
+    /// `settings.toml` `[storage] dir`.
+    Setting,
+    /// Standard der Plattform.
+    Platform,
+}
+
+/// Aufgeloeste Daten- und Cache-Wurzel samt Quelle je Wurzel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StorageRoots {
+    pub data_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub data_source: RootSource,
+    pub cache_source: RootSource,
+}
+
+impl StorageRoots {
+    /// Stammt mindestens eine Wurzel aus der Umgebung?
+    pub fn any_env(&self) -> bool {
+        self.data_source == RootSource::Env || self.cache_source == RootSource::Env
+    }
+}
+
+/// Reine Aufloesung: je Wurzel Env > Einstellung > Plattform. Die Einstellung
+/// ergibt Daten = `setting`, Cache = `setting/cache`. `None`, wenn eine der
+/// beiden Wurzeln keine Quelle hat.
+pub fn resolve_roots(
+    env_data: Option<PathBuf>,
+    env_cache: Option<PathBuf>,
+    setting: Option<&Path>,
+    platform_data: Option<PathBuf>,
+    platform_cache: Option<PathBuf>,
+) -> Option<StorageRoots> {
+    let (data_dir, data_source) = match (env_data, setting) {
+        (Some(e), _) => (e, RootSource::Env),
+        (None, Some(s)) => (s.to_path_buf(), RootSource::Setting),
+        (None, None) => (platform_data?, RootSource::Platform),
+    };
+    let (cache_dir, cache_source) = match (env_cache, setting) {
+        (Some(e), _) => (e, RootSource::Env),
+        (None, Some(s)) => (s.join(CACHE_SUBDIR), RootSource::Setting),
+        (None, None) => (platform_cache?, RootSource::Platform),
+    };
+    Some(StorageRoots {
+        data_dir,
+        cache_dir,
+        data_source,
+        cache_source,
+    })
+}
+
+/// Wurzeln der App: liest `LUMEN_DATA_DIR`/`LUMEN_CACHE_DIR` (nur nicht
+/// leer) und die Plattform-Ordner, dann `resolve_roots`.
+pub fn storage_roots(setting: Option<&Path>) -> Option<StorageRoots> {
+    resolve_roots(
+        env_path("LUMEN_DATA_DIR"),
+        env_path("LUMEN_CACHE_DIR"),
+        setting,
+        platform_data_dir(),
+        platform_cache_dir(),
+    )
+}
+
+fn env_path(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
 
 /// Ordner fuer App-Daten (Ausweichordner der Begleitdateien). `None`, wenn
 /// es keinen gibt (kein `HOME`, Windows-Aufruf gescheitert).

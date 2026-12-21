@@ -12,7 +12,7 @@ use common::TempDir;
 use common::fake_catalog::Call;
 use common::library::{Aufbau, L, bibliothek_mit, thumb_cache, zeile};
 use egui::{Event, Key, Modifiers, MouseWheelSource, MouseWheelUnit, Pos2, pos2, vec2};
-use egui_kittest::kittest::{Queryable, by};
+use egui_kittest::kittest::{NodeT, Queryable, by};
 use lumen::loupe::open::FakeOpenCall;
 use lumen::loupe::{FakeLoupeOpen, InstantSource, LoupeOpenEvent, LoupeOpenPort, LoupeOpener};
 use lumen::render::RenderSlot;
@@ -121,7 +121,7 @@ impl T {
             .and_then(|v| v.instant.as_ref().map(|i| i.source))
     }
 
-    fn fokus_im_dialog(&self) -> bool {
+    fn fokus_in_lupe(&self) -> bool {
         common::by_test_id(&self.l.h, ids::LOUPE)
             .query(by().predicate(|n| n.is_focused()))
             .is_some()
@@ -882,15 +882,214 @@ fn raster_unter_lupe_nicht_gezeichnet() {
 }
 
 #[test]
-fn dialog_fokus_start_und_tab_bleibt_drin() {
+fn fokus_start_und_tab_reihenfolge() {
+    // N11 Task 6: die Lupe ist ein Bereich unter Menueleiste und Reitern;
+    // Tab laeuft Menueleiste -> Reiter -> Lupe (Zeichenreihenfolge).
     let mut t = lupe(3);
     t.l.klick_id(&ids::image_loupe(ImageId(2)));
     t.l.laufen(3);
     assert_eq!(t.l.fokus_id().as_deref(), Some(ids::LOUPE_CLOSE));
-    for i in 0..20 {
+    let mut folge = Vec::new();
+    for i in 0..40 {
         t.l.taste(Key::Tab, Modifiers::NONE);
-        assert!(t.fokus_im_dialog(), "Tab {i}: {:?}", t.l.fokus_id());
+        let id = t.l.fokus_id();
+        let k = if t.fokus_in_lupe() {
+            'L'
+        } else {
+            match id.as_deref() {
+                Some(x) if x.starts_with("editor-menu-") => 'M',
+                Some(x) if x == ids::VIEW_LIBRARY || x == ids::VIEW_EDITOR => 'V',
+                _ => panic!("Tab {i}: Fokus ausserhalb {id:?}"),
+            }
+        };
+        folge.push((k, id));
     }
+    pruefe_tab_folge(&folge);
+}
+
+/// Menueleiste vor den Reitern, nach den Reitern die Lupe bzw. der
+/// Vergleich (`L`); alle drei kommen vor.
+fn pruefe_tab_folge(folge: &[(char, Option<String>)]) {
+    let pos = |id: &str| folge.iter().position(|(_, f)| f.as_deref() == Some(id));
+    let datei = pos(ids::MENU_FILE).expect("Menue Datei im Tab-Umlauf");
+    let reiter = pos(ids::VIEW_LIBRARY).expect("Reiter Bibliothek im Tab-Umlauf");
+    assert!(datei < reiter, "Menueleiste vor den Reitern: {folge:?}");
+    let mut nach_reiter = false;
+    for w in folge.windows(2) {
+        if w[0].0 == 'V' && w[1].0 != 'V' {
+            assert_eq!(w[1].0, 'L', "nach den Reitern folgt der Bereich: {folge:?}");
+            nach_reiter = true;
+        }
+        if w[0].0 == 'L' && w[1].0 != 'L' {
+            assert_eq!(
+                w[1].0, 'M',
+                "nach dem Bereich folgt die Menueleiste: {folge:?}"
+            );
+        }
+    }
+    assert!(
+        nach_reiter,
+        "Uebergang Reiter -> Bereich gesehen: {folge:?}"
+    );
+}
+
+#[test]
+fn lupe_kein_modal() {
+    let mut t = lupe(3);
+    t.l.klick_id(&ids::image_loupe(ImageId(2)));
+    t.l.laufen(2);
+    let n = common::by_test_id(&t.l.h, ids::LOUPE);
+    assert!(!n.accesskit_node().is_modal(), "kein Modal");
+    assert_eq!(n.accesskit_node().role(), egui::accesskit::Role::Region);
+    assert!(t.l.gibt(ids::MENU_FILE), "Menueleiste sichtbar");
+    assert!(t.l.gibt(ids::VIEW_LIBRARY), "Reiter sichtbar");
+}
+
+#[test]
+fn menueleiste_bei_offener_lupe_klickbar() {
+    let mut t = lupe(3);
+    t.l.klick_id(&ids::image_loupe(ImageId(2)));
+    t.l.laufen(2);
+    assert!(t.offen());
+    t.l.klick_id(ids::MENU_HELP);
+    t.l.laufen(1);
+    let p =
+        t.l.h
+            .get(by().predicate(|n| {
+                n.author_id().is_none()
+                    && n.label()
+                        .is_some_and(|l| l.starts_with(lumen::strings::MENU_HELP_SHORTCUTS))
+            }))
+            .rect()
+            .center();
+    t.l.klick_mit(p, Modifiers::NONE, false);
+    t.l.laufen(1);
+    assert!(t.l.a().help_open(), "Hilfe offen");
+    assert!(t.offen(), "Lupe weiter offen");
+}
+
+#[test]
+fn esc_schliesst_offenes_menue_zuerst() {
+    let menues = |t: &T| {
+        t.l.h
+            .query_all(by().predicate(|n| n.role() == egui::accesskit::Role::Menu))
+            .count()
+    };
+    let mut t = lupe(3);
+    t.l.klick_id(&ids::image_loupe(ImageId(2)));
+    t.l.laufen(2);
+    let vor = menues(&t);
+    t.l.klick_id(ids::MENU_VIEW);
+    t.l.laufen(1);
+    assert!(egui::Popup::is_any_open(&t.l.h.ctx), "Menue Ansicht offen");
+    t.l.taste(Key::Escape, Modifiers::NONE);
+    t.l.laufen(1);
+    assert!(t.offen(), "erstes Esc schliesst nur das Menue");
+    assert!(!egui::Popup::is_any_open(&t.l.h.ctx), "Menue zu");
+    // Die Menueleiste ist selbst ein `Menu`-Knoten: kein weiterer offen.
+    assert_eq!(menues(&t), vor, "kein offenes Menue");
+    t.l.taste(Key::Escape, Modifiers::NONE);
+    t.l.laufen(2);
+    assert!(!t.offen(), "zweites Esc schliesst die Lupe");
+}
+
+// ----- N11 Task 7: Reiter und Menue unter der Lupe -----
+
+#[test]
+fn reiter_editor_oeffnet_lupenbild_ohne_sitzung() {
+    let mut t = lupe(3);
+    t.l.klick_id(&ids::image_loupe(ImageId(2)));
+    t.l.laufen(2);
+    assert!(t.l.a().session().is_none(), "keine Sitzung");
+    assert!(!t.l.aus(ids::VIEW_EDITOR), "Reiter Editor an");
+    t.l.klick_id(ids::VIEW_EDITOR);
+    t.l.laufen(2);
+    assert!(!t.offen(), "Lupe zu");
+    assert_eq!(t.l.a().view(), MainView::Editor);
+    assert_eq!(t.l.a().session().and_then(|s| s.image_id), Some(ImageId(2)));
+}
+
+#[test]
+fn reiter_editor_folgt_geblaettertem_bild() {
+    let dir = TempDir::new("lupe-reiter-editor");
+    let mut z = HashMap::new();
+    let mut r = zeile(1);
+    r.path = testbild(&dir);
+    r.file_name = "bild.jpg".into();
+    z.insert(1, r);
+    let mut t = lupe_mit(4, mit_zeilen(z));
+    editor_mit_bild_1(&mut t);
+    t.l.app().dispatch(cmd::VIEW_LIBRARY);
+    t.l.laufen(30);
+    assert_eq!(t.l.a().view(), MainView::Library);
+    t.l.klick_id(&ids::image_loupe(ImageId(2)));
+    t.l.laufen(2);
+    t.l.app().dispatch(cmd::LOUPE_NEXT);
+    t.l.laufen(2);
+    assert_eq!(t.aktuell(), Some(3));
+    t.l.klick_id(ids::VIEW_EDITOR);
+    t.l.laufen(2);
+    assert!(!t.offen(), "Lupe zu");
+    assert_eq!(t.l.a().view(), MainView::Editor);
+    assert_eq!(t.l.a().session().and_then(|s| s.image_id), Some(ImageId(3)));
+}
+
+#[test]
+fn reiter_bibliothek_schliesst_lupe() {
+    let mut t = lupe(3);
+    t.l.klick_id(&ids::image_loupe(ImageId(2)));
+    t.l.laufen(2);
+    assert!(t.offen());
+    t.l.klick_id(ids::VIEW_LIBRARY);
+    t.l.laufen(3);
+    assert!(!t.offen(), "Lupe zu");
+    assert_eq!(t.l.a().view(), MainView::Library);
+    assert_eq!(
+        t.l.fokus_id().as_deref(),
+        Some(ids::image_tile(ImageId(2)).as_str())
+    );
+}
+
+#[test]
+fn reiter_marketplace_schliesst_lupe() {
+    let net = common::fake_net::FakeNet::new();
+    let port = net.clone();
+    let mut t = lupe_mit(
+        3,
+        Aufbau {
+            deps: Box::new(move |d| d.net = Some(port.port())),
+            ..Aufbau::default()
+        },
+    );
+    t.l.klick_id(&ids::image_loupe(ImageId(2)));
+    t.l.laufen(2);
+    assert!(t.offen());
+    t.l.klick_id(ids::MARKETPLACE_OPEN);
+    t.l.laufen(3);
+    assert!(!t.offen(), "Lupe zu");
+    assert_eq!(t.l.a().view(), MainView::Marketplace);
+    drop(net);
+}
+
+#[test]
+fn menue_export_unter_lupe_aus() {
+    let mut t = lupe(3);
+    t.l.klick_id(&ids::image_loupe(ImageId(2)));
+    t.l.laufen(2);
+    assert!(t.offen());
+    let modell = t.l.a().menu_model();
+    for id in [cmd::FILE_EXPORT, cmd::FILE_OPEN] {
+        let e = modell
+            .entries(lumen::ui::Menu::File)
+            .iter()
+            .find(|e| e.id == id)
+            .unwrap_or_else(|| panic!("{id} im Menue Datei"))
+            .clone();
+        assert!(!e.enabled, "{id} unter der Lupe aus");
+    }
+    assert_eq!(t.l.app().dispatch(cmd::FILE_EXPORT), None);
+    t.l.laufen(1);
+    assert!(t.offen(), "Lupe weiter offen");
 }
 
 #[test]
@@ -1527,21 +1726,34 @@ fn unerreichbar_oder_kaputt_kein_dauerwecken() {
     r.volume_id = VolumeId(2);
     z.insert(2, r);
     let mut t = lupe_mit(4, mit_zeilen(z));
-    let ohne_wecken = |t: &T, was: &str| {
-        let rest = repaint_delay(&t.l);
-        assert!(
-            rest > std::time::Duration::from_millis(50),
-            "{was}: {rest:?} {:?}",
-            t.l.h.ctx.repaint_causes()
-        );
+    // Die Vorschaubild-Leser von Bibliothek und Lupe (echte Threads) wecken
+    // einmal per `waker`, wenn ihre Antwort eintrifft; landet das kurz vor
+    // dem geprueften Frame, meldet egui 0 ns. Das ist kein Dauerwecken: darum
+    // bis zu 5 s auf einen ruhigen Frame warten. Wer alle 50 ms weckt, wird
+    // nie ruhig.
+    let ohne_wecken = |t: &mut T, was: &str| {
+        let bis = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let rest = repaint_delay(&t.l);
+            if rest > std::time::Duration::from_millis(50) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < bis,
+                "{was}: {rest:?} {:?}",
+                t.l.h.ctx.repaint_causes()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            t.l.laufen(0);
+        }
     };
     t.l.klick_id(&ids::image_loupe(ImageId(1)));
     t.l.laufen(4);
-    ohne_wecken(&t, "Datei fehlt");
+    ohne_wecken(&mut t, "Datei fehlt");
     t.l.app().dispatch(cmd::LOUPE_NEXT);
     t.l.laufen(4);
     assert_eq!(t.aktuell(), Some(2));
-    ohne_wecken(&t, "offline");
+    ohne_wecken(&mut t, "offline");
     t.l.app().dispatch(cmd::LOUPE_NEXT);
     t.l.laufen(2);
     assert_eq!(t.aktuell(), Some(3));
@@ -1552,14 +1764,14 @@ fn unerreichbar_oder_kaputt_kein_dauerwecken() {
     t.l.fake.push(CatalogEvent::ImagesChanged(vec![ImageId(3)]));
     t.l.laufen(4);
     assert!(t.l.a().loupe().is_some_and(|v| !v.decoding));
-    ohne_wecken(&t, "Datei waehrend des Decodes weg");
+    ohne_wecken(&mut t, "Datei waehrend des Decodes weg");
     // Lesefehler.
     t.l.app().dispatch(cmd::LOUPE_NEXT);
     t.l.laufen(2);
     assert_eq!(t.aktuell(), Some(4));
     t.fehler(4);
     t.l.laufen(4);
-    ohne_wecken(&t, "Lesefehler");
+    ohne_wecken(&mut t, "Lesefehler");
 }
 
 /// Abschluss-Review R1 (app-loupe 4 und 13): „Im Editor öffnen“ aus der

@@ -21,6 +21,10 @@ pub enum PageAction {
     Restore(PathBuf),
     /// „Neuen Katalog anlegen“.
     Recreate,
+    /// „Erneut versuchen“ (Lumen-Ordner nicht erreichbar, N11).
+    Retry,
+    /// „Anderen Ordner wählen …“ (Lumen-Ordner nicht erreichbar, N11).
+    ChooseOtherFolder,
 }
 
 /// Text mit Test-ID (AccessKit-Name = Text).
@@ -83,8 +87,18 @@ pub fn error_alert(ui: &mut Ui, text: &str) {
         .accesskit_node_builder(r.id, |n| n.set_role(egui::accesskit::Role::Alert));
 }
 
+/// Platzhalter beim ersten Start (N11): der Katalog oeffnet, sobald der
+/// Lumen-Ordner im Onboarding feststeht. Keine Fehlerseite.
+pub fn await_folder(ui: &mut Ui) {
+    centered(ui, |ui| {
+        text(ui, strings::CATALOG_AWAIT_FOLDER, ids::CATALOG_AWAIT_FOLDER)
+    });
+}
+
 /// Fehlerseite fuer ein gescheitertes Oeffnen (nicht „beschädigt“).
-pub fn failure(ui: &mut Ui, err: &OpenError) -> Option<PageAction> {
+/// `folder_error` = Ablehnung eines auf „nicht erreichbar“ gewaehlten
+/// Ordners (N11), als `library-error` unter den Knoepfen.
+pub fn failure(ui: &mut Ui, err: &OpenError, folder_error: Option<&str>) -> Option<PageAction> {
     centered(ui, |ui| match err {
         OpenError::Locked => {
             text(ui, strings::CATALOG_LOCKED, ids::CATALOG_LOCKED);
@@ -110,12 +124,89 @@ pub fn failure(ui: &mut Ui, err: &OpenError) -> Option<PageAction> {
             text(ui, &t, ids::CATALOG_MIGRATION_FAILED);
             None
         }
+        OpenError::Missing { dir } => {
+            let a = missing(ui, dir);
+            if let Some(e) = folder_error {
+                ui.add_space(8.0);
+                error_alert(ui, e);
+            }
+            a
+        }
         OpenError::Corrupt { .. } | OpenError::Io(_) | OpenError::Sqlite(_) => {
             let t = format!("{}{err}", strings::CATALOG_OPEN_FAILED_PREFIX);
             text(ui, &t, ids::CATALOG_OPEN_FAILED);
             None
         }
     })
+}
+
+/// Seite „Lumen-Ordner nicht erreichbar“ (N11): Pfad, Hinweis und die
+/// Knoepfe „Erneut versuchen“, „Anderen Ordner wählen …“, „Beenden“.
+fn missing(ui: &mut Ui, dir: &Path) -> Option<PageAction> {
+    let r = ui.scope(|ui| {
+        ui.heading(RichText::new(strings::CATALOG_MISSING).color(theme::STONE_200));
+        ui.add_space(8.0);
+        ui.label(RichText::new(dir.display().to_string()).color(theme::STONE_200));
+        ui.add_space(4.0);
+        ui.label(RichText::new(strings::CATALOG_MISSING_HINT).color(theme::STONE_400));
+    });
+    let name = format!("{}: {}", strings::CATALOG_MISSING, dir.display());
+    r.response
+        .widget_info(|| WidgetInfo::labeled(Role::Label, true, &name));
+    a11y::set_test_id(ui.ctx(), r.response.id, ids::CATALOG_MISSING);
+    ui.add_space(12.0);
+    let mut out = None;
+    ui.horizontal(|ui| {
+        let k = ui.button(strings::CATALOG_MISSING_RETRY);
+        a11y::set_test_id(ui.ctx(), k.id, ids::CATALOG_MISSING_RETRY);
+        if k.clicked() {
+            out = Some(PageAction::Retry);
+        }
+        let k = ui.button(strings::CATALOG_MISSING_CHOOSE);
+        a11y::set_test_id(ui.ctx(), k.id, ids::CATALOG_MISSING_CHOOSE);
+        if k.clicked() {
+            out = Some(PageAction::ChooseOtherFolder);
+        }
+        let k = ui.button(strings::MENU_FILE_QUIT);
+        a11y::set_test_id(ui.ctx(), k.id, ids::CATALOG_QUIT);
+        if k.clicked() {
+            out = Some(PageAction::Quit);
+        }
+    });
+    out
+}
+
+/// Rueckfrage „Neuen, leeren Katalog anlegen?“ (N11, „Anderen Ordner
+/// wählen …“ mit leerem oder neuem Ordner): `Some(true)` = Anlegen,
+/// `Some(false)` = Abbrechen. `removable` zeigt den Hinweis zur Platte.
+pub fn new_catalog_dialog(ctx: &egui::Context, dir: &Path, removable: bool) -> Option<bool> {
+    let mut out = None;
+    egui::Modal::new(Id::unique("lumen-catalog-new"))
+        .frame(crate::ui::help::card_frame())
+        .show(ctx, |ui| {
+            ui.set_max_width(480.0);
+            ui.heading(RichText::new(strings::FOLDER_NEW_CATALOG).color(theme::STONE_200));
+            ui.add_space(8.0);
+            ui.label(RichText::new(dir.display().to_string()).color(theme::STONE_200));
+            if removable {
+                ui.add_space(4.0);
+                ui.label(RichText::new(strings::FOLDER_REMOVABLE_HINT).color(theme::STONE_400));
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let k = ui.button(strings::FOLDER_NEW_CATALOG_YES);
+                a11y::set_test_id(ui.ctx(), k.id, ids::CATALOG_NEW_CONFIRM);
+                if k.clicked() {
+                    out = Some(true);
+                }
+                let k = ui.button(strings::FOLDER_NEW_CATALOG_NO);
+                a11y::set_test_id(ui.ctx(), k.id, ids::CATALOG_NEW_CANCEL);
+                if k.clicked() {
+                    out = Some(false);
+                }
+            });
+        });
+    out
 }
 
 /// Dialog `catalog-corrupt` (beim Oeffnen oder im Betrieb): „Letzte
@@ -156,12 +247,15 @@ pub fn corrupt_dialog(ctx: &egui::Context, backup: Option<&Path>) -> Option<Page
 
 /// Umschalter Bibliothek/Editor (`view-library`/`view-editor`, Rolle Tab,
 /// `aria-selected`); `editor_enabled = false` ohne geoeffnetes Bild.
-/// Liefert die angeklickte Ansicht.
+/// Liefert die angeklickte Ansicht. `overlay` = Lupe oder Vergleich offen
+/// (N11 Task 7): dann ist auch der gewaehlte Reiter klickbar (schliesst die
+/// Ebene).
 pub fn view_tabs(
     ui: &mut Ui,
     view: crate::view::View,
     editor_enabled: bool,
     marketplace: bool,
+    overlay: bool,
 ) -> Option<crate::view::View> {
     use crate::view::View;
     let mut out = None;
@@ -197,7 +291,7 @@ pub fn view_tabs(
                 n.set_selected(gewaehlt);
                 n.set_author_id(id.to_owned());
             });
-            if r.clicked() && !gewaehlt {
+            if r.clicked() && (!gewaehlt || overlay) {
                 out = Some(v);
             }
         }

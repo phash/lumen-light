@@ -75,6 +75,7 @@ use std::time::Duration;
 
 use lumen_core::edit_state::ImageEditState;
 use lumen_core::library::meta::ImageMetaPatch;
+use lumen_core::library::sharpness::SharpnessRecord;
 use lumen_core::presets::{PresetBody, default_presets};
 use lumen_core::profile_groups::GroupSet;
 use lumen_core::util::natural::natural_key;
@@ -86,7 +87,7 @@ use rusqlite::{
 
 use crate::batch::{self, BatchDbError, UndoError};
 use crate::card_import::{self, Candidate, CardStart};
-use crate::db::{self, CatalogLock, CatalogPaths};
+use crate::db::{self, CatalogLock, CatalogPaths, OpenMode};
 use crate::edit_hash::edit_hash;
 use crate::edits::{self, EditConflict, EditVersion};
 use crate::events::{CatalogEvent, Sink, StoredSidecar};
@@ -157,6 +158,11 @@ pub(crate) enum CatalogCmd {
     LoadEdit {
         id: ImageId,
         req: u64,
+    },
+    /// N11: Schaerfe-Urteil speichern (`sharp_at` = jetzt).
+    SetSharpness {
+        id: ImageId,
+        rec: SharpnessRecord,
     },
     RemoveImages {
         ids: Vec<ImageId>,
@@ -473,6 +479,8 @@ fn fault_error(code: ErrorCode) -> rusqlite::Error {
 
 pub(crate) struct Writer {
     paths: CatalogPaths,
+    /// `MustExist`: fehlender Katalog wird nicht angelegt (N11).
+    mode: OpenMode,
     sink: Sink,
     reader: Sender<ReaderCmd>,
     corrupt: Arc<AtomicBool>,
@@ -513,6 +521,7 @@ pub(crate) struct Writer {
 impl Writer {
     pub(crate) fn new(
         paths: CatalogPaths,
+        mode: OpenMode,
         sink: Sink,
         reader: Sender<ReaderCmd>,
         corrupt: Arc<AtomicBool>,
@@ -520,6 +529,7 @@ impl Writer {
     ) -> Self {
         Self {
             paths,
+            mode,
             sink,
             reader,
             corrupt,
@@ -582,6 +592,31 @@ impl Writer {
 
     /// Sperre holen (falls noch nicht), `open_db`, Ergebnis melden.
     fn open(&mut self) {
+        // N11: ohne Katalogdatei nichts anlegen (keine Sperre, kein Ordner).
+        // `reset_file` (Wiederherstellen/Neu anlegen) braucht eine Sperre und
+        // laeuft deshalb nie in diesem Zweig.
+        if self.lock.is_none()
+            && self.mode == OpenMode::MustExist
+            && !self.paths.catalog().is_file()
+        {
+            return self.open_failed(OpenError::Missing {
+                dir: self.paths.data_dir.clone(),
+            });
+        }
+        // Ebenso fuer den Cache: fehlt der Ordner darueber (Cache aus
+        // `[storage] dir` auf einer nicht eingehaengten Platte, Daten aus der
+        // Umgebung), entstuende `thumbs.sqlite` sonst auf dem leeren
+        // Einhaengepunkt (Final-Review storage-3).
+        if self.lock.is_none()
+            && self.mode == OpenMode::MustExist
+            && let Some(oben) = self.paths.cache_dir.parent()
+            && !oben.as_os_str().is_empty()
+            && !oben.is_dir()
+        {
+            return self.open_failed(OpenError::Missing {
+                dir: oben.to_path_buf(),
+            });
+        }
         if self.lock.is_none() {
             match CatalogLock::acquire(&self.paths.lock()) {
                 Ok(l) => self.lock = Some(l),
@@ -764,6 +799,15 @@ impl Writer {
                 self.preset_answer(req, r, |preset| CatalogEvent::PresetChanged { req, preset });
             }
             CatalogCmd::LoadEdit { id, req } => self.load_edit(id, req),
+            CatalogCmd::SetSharpness { id, rec } => match self.write(|c, f| {
+                check_fault(f)?;
+                set_sharpness(c, id, &rec, now_ms())
+            }) {
+                Ok(true) => self.sink.send(CatalogEvent::ImagesChanged(vec![id])),
+                // Bild inzwischen entfernt: nichts geaendert.
+                Ok(false) => {}
+                Err(msg) => self.sink.send(CatalogEvent::Error(msg)),
+            },
             CatalogCmd::RemoveImages { ids, req } => {
                 let ids = dedupe(ids);
                 match self.write(|c, f| remove_images(c, f, &ids)) {
@@ -3069,6 +3113,35 @@ fn fill_hold(conn: &Connection, rows: usize) -> rusqlite::Result<rusqlite::Trans
 fn dedupe(ids: Vec<ImageId>) -> Vec<ImageId> {
     let mut seen = HashSet::with_capacity(ids.len());
     ids.into_iter().filter(|i| seen.insert(*i)).collect()
+}
+
+/// N11: Urteil in die `sharp_*`-Spalten (Migration 004); Bewertung, Label,
+/// Markierung, XMP und Begleitdatei bleiben unberuehrt. `false` = Bild gibt
+/// es nicht (mehr).
+fn set_sharpness(
+    conn: &Connection,
+    id: ImageId,
+    rec: &SharpnessRecord,
+    at_ms: i64,
+) -> Result<bool, WriteError> {
+    let size = i64::try_from(rec.size)
+        .map_err(|_| WriteError::Text(format!("Dateigroesse {} zu gross", rec.size)))?;
+    let n = conn
+        .prepare_cached(
+            "UPDATE images SET sharp_verdict = ?1, sharp_version = ?2, sharp_size = ?3,
+               sharp_mtime_ns = ?4, sharp_sha256 = ?5, sharp_at = ?6
+             WHERE id = ?7",
+        )?
+        .execute(params![
+            rec.verdict.wire_name(),
+            rec.version,
+            size,
+            rec.mtime_ns,
+            rec.sha256.as_ref().map(|h| h.as_slice()),
+            at_ms,
+            id.0,
+        ])?;
+    Ok(n > 0)
 }
 
 pub(crate) fn check_fault(fault: Option<ErrorCode>) -> rusqlite::Result<()> {

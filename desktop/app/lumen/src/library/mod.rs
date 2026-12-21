@@ -6,7 +6,7 @@
 //! Stapel- und Jobleiste (`filter_bar`, `sources`, `batch_bar`, `job_bar`),
 //! Zustaende (`states`), Entfernen (`remove`), Ordner-Import (`import_ui`).
 //! Task 17: Kamera-Import (`card_dialog`). N7: Slot „Weitere Aktionen“
-//! (`more_actions`).
+//! (`more_actions`). N11: Schaerfe-Rahmen und -Symbol (`sharpness_mark`).
 
 pub mod anchor;
 pub mod batch_bar;
@@ -21,6 +21,7 @@ pub mod more_actions;
 pub mod navigation;
 pub mod pages;
 pub mod remove;
+pub mod sharpness_mark;
 pub mod sources;
 pub mod state;
 pub mod states;

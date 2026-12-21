@@ -143,6 +143,14 @@ fn im_editor(l: &mut L, id: i64) {
     });
 }
 
+/// Bis das Vollbild des offenen Bildes da ist (vor `__forget_full_image`,
+/// N11 Task 1: sonst setzt ein spaetes `StageEvent::Full` es neu).
+fn bis_vollbild(l: &mut L) {
+    l.warte("Vollbild", |l| {
+        l.a().session().is_some_and(|s| s.full_available)
+    });
+}
+
 fn strg_e(l: &mut L) {
     l.taste(Key::E, Modifiers::CTRL);
     l.laufen(1);
@@ -508,6 +516,7 @@ fn wechsel_vor_vollbild_exportiert_stand_im_speicher() {
     let d = TempDir::new("n8-export-wechsel");
     let mut m = mit(3, echte_zeilen(d.path(), &[1, 2, 3]), None);
     im_editor(&mut m.l, 1);
+    bis_vollbild(&mut m.l);
     m.l.app().set_adjustment(AdjustmentKey::Exposure, 0.4);
     m.l.laufen(1);
     m.l.app().__forget_full_image();
@@ -546,9 +555,7 @@ fn neu_decode_gescheitert_export_ueber_datei() {
     let d = TempDir::new("r2-refill-fehler");
     let mut m = mit(1, echte_zeilen(d.path(), &[1]), None);
     im_editor(&mut m.l, 1);
-    m.l.warte("Vollbild", |l| {
-        l.a().session().is_some_and(|s| s.full_available)
-    });
+    bis_vollbild(&mut m.l);
     m.l.app().set_adjustment(AdjustmentKey::Exposure, 0.4);
     m.l.laufen(1);
     // Vollbild abgegeben (wie nach der Lupe), die Datei ist inzwischen weg.
@@ -815,12 +822,13 @@ fn wartender_export_sichtbar_und_beenden_fragt() {
     assert_eq!(m.l.a().export_waiting(), 0);
 }
 
-/// N8 I3 im Editor: Strg+E direkt nach dem Oeffnen (Vollbild fehlt noch).
+/// N8 I3 im Editor: Strg+E, während das Vollbild fehlt (abgegeben).
 #[test]
 fn wartender_export_im_editor_sichtbar() {
     let d = TempDir::new("n8-export-wartet-editor");
     let mut m = mit(1, echte_zeilen(d.path(), &[1]), None);
     im_editor(&mut m.l, 1);
+    bis_vollbild(&mut m.l);
     m.l.app().__forget_full_image();
     strg_e(&mut m.l);
     m.l.klick_id(ids::EXPORT_CONFIRM);
@@ -831,6 +839,34 @@ fn wartender_export_im_editor_sichtbar() {
     m.l.app().dispatch(cmd::FILE_QUIT);
     m.l.laufen(1);
     assert!(m.l.gibt(ids::EXPORT_QUIT_DIALOG));
+}
+
+/// N11 Task 1: der Haken hinterlaesst den Zustand wie `__reload_full`
+/// (ohne Neu-Decode): kein Vollbild, `full_available` aus.
+#[test]
+fn vollbild_vergessen_setzt_zustand_wie_neu_decode() {
+    let d = TempDir::new("n11-vergessen");
+    let mut m = mit(1, echte_zeilen(d.path(), &[1]), None);
+    im_editor(&mut m.l, 1);
+    bis_vollbild(&mut m.l);
+    let reloads = m.l.a().__full_reloads();
+    m.l.app().__forget_full_image();
+    m.l.laufen(2);
+    assert!(!m.l.a().__has_full_image());
+    assert!(
+        !m.l.a().session().expect("Sitzung").full_available,
+        "wie __reload_full"
+    );
+    assert_eq!(m.l.a().__full_reloads(), reloads, "kein Neu-Decode");
+}
+
+/// N11 Task 1: ohne Vollbild bricht der Haken laut ab.
+#[test]
+#[should_panic(expected = "erst auf full_available warten")]
+fn vollbild_vergessen_ohne_vollbild_bricht_ab() {
+    let d = TempDir::new("n11-vergessen-ohne");
+    let mut m = mit(1, echte_zeilen(d.path(), &[1]), None);
+    m.l.app().__forget_full_image();
 }
 
 /// Review Minor 1: endet ein neuer Stapel, verschwindet die Meldung eines

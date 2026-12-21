@@ -1,7 +1,8 @@
 # 6. Laufzeitsicht
 
 Dieses Kapitel zeigt acht typische Abläufe der Desktop-App zur Laufzeit, dazu den Start mit dem
-Öffnen des Katalogs und den Fehlerfall „Grafikgerät verloren“. Jedes Szenario hat ein
+Öffnen des Katalogs, den Fehlerfall „Grafikgerät verloren“ und seit N11 den Lumen-Ordner (Start ohne
+Ordner, Verschieben) und den Schärfe-Lauf. Jedes Szenario hat ein
 Sequenzdiagramm und eine kurze Erklärung. Die Bausteine selbst beschreibt die
 [Bausteinsicht](05-bausteinsicht.md), die Gründe für die Thread-Aufteilung stehen in den
 [Architekturentscheidungen](09-architekturentscheidungen.md), die Zeitgrenzen in den
@@ -43,6 +44,8 @@ Thread-Namen in diesem Kapitel stammen aus dem Code (`std::thread::Builder::name
 | `lumen-export`, `lumen-export-decode` | `app/lumen/src/export_worker.rs` | 7 |
 | `lumen-net`, `lumen-net-login`, `lumen-net-browser` | `lumen-net/src/worker.rs`, `loopback.rs`, `browser.rs` | – (N9) |
 | `lumen-mkt-img` | `app/lumen/src/marketplace/previews.rs` | – (N9) |
+| `lumen-dir-check`, `lumen-dir-move`, `lumen-dir-clean` | `app/lumen/src/app.rs` | 11 (N11) |
+| `lumen-sharp-batch` | `app/lumen/src/sharp_batch.rs` | 12 (N11) |
 
 ## 6.1 Bild öffnen im Editor
 
@@ -600,8 +603,96 @@ Sperre. Ein offenes Katalog-Bild bzw. die Bibliothek gibt sie über `LUMEN_RESTA
 Bilder scheitern mit `Gpu`. Stirbt der Thread `lumen-export` durch eine Panik, scheitern das laufende
 und alle wartenden Bilder mit `ERR_THREAD_PANIC`; spätere Stapel scheitern sofort.
 
+## 6.11 Lumen-Ordner: Start ohne Ordner und Verschieben (N11)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UI as UI-Thread (logic)
+    participant ST as storage::start_mode
+    participant C as lumen-dir-check
+    participant M as lumen-dir-move
+    participant W as lumen-catalog-w
+
+    UI->>ST: storage_roots([storage] dir) → StorageRoots
+    alt Einstellung gesetzt, Ordner fehlt
+        ST-->>UI: Open(MustExist)
+        UI->>W: Catalog::open_with_mode(MustExist)
+        W-->>UI: OpenFailed(Missing) – nichts angelegt
+        UI->>UI: Seite „Lumen-Ordner nicht erreichbar“
+    else erster Start, kein Katalog am Standardort
+        ST-->>UI: AwaitFolder
+        UI->>UI: Onboarding-Seite „Lumen-Ordner“
+        UI->>C: check_target(Ordner, Volumes, Kartenwurzeln)
+        C-->>UI: TargetOk / TargetRefusal
+        UI->>W: open_with_mode(CreateIfMissing bzw. MustExist)
+    end
+    Note over UI: Verschieben (Datei › Lumen-Ordner verschieben …)
+    UI->>UI: work_in_flight()? sonst Ordnerdialog
+    UI->>C: check_move_target, plan_move, check_space
+    UI->>UI: Rückfrage (Größe, „Lumen startet danach neu.“)
+    UI->>W: Katalog schließen (Checkpoint, WAL weg)
+    UI->>M: copy_and_verify → finish_move
+    alt Erfolg
+        M-->>UI: Done(Ok)
+        UI->>UI: [storage] dir + moved_from schreiben, Neustart
+    else Abbruch, Prüfsummen- oder Platzfehler
+        M-->>UI: Done(Err) nach discard_move
+        UI->>W: alten Katalog MustExist neu öffnen
+    end
+```
+
+**Eine Auflösung der Wurzeln.** `lumen_sidecar::app_dirs::storage_roots` bestimmt Daten- und
+Cache-Ordner einmal je Start (je Wurzel Umgebungsvariable vor `[storage] dir` vor Plattform).
+`storage::start_mode` entscheidet daraus: Einstellung → `MustExist`, Umgebung → `CreateIfMissing`,
+Plattform ohne Katalog beim ersten Start → `AwaitFolder`. Bei `MustExist`/`AwaitFolder` bekommen
+`lumen-io` und der Export den Datenordner erst nach `Opened`; so entsteht auf einer fehlenden Platte
+weder `catalog.sqlite` noch `cache/` noch `sidecars/`.
+
+**Prüfen auf Kurzläufern.** Die Zielprüfung (`lumen-dir-check`) legt den Zielordner nie an; die
+Schreibprobe geht in den nächsten vorhandenen Vorfahren. Für Onboarding und „Anderen Ordner wählen …“
+bestimmt sie die Kartenwurzeln selbst, beim Verschieben kommen sie aus dem offenen Katalog.
+
+**Verschieben ohne Halbzustand.** Kopiert wird in `<Ziel>/.lumen-move-tmp/` mit SHA-256 beim Lesen,
+`fsync` und `rename`, danach jede Datei erneut gelesen und verglichen und `PRAGMA integrity_check` auf
+der Kopie. Abbruch, Prüfsummenfehler oder volles Ziel lassen den alten Ordner unverändert, das Ziel
+ohne Reste und die Einstellung unverändert; der alte Katalog öffnet wieder. Nach dem Neustart bietet
+Lumen einmal „Alte Daten löschen“ an (`lumen-dir-clean`, schont jede aktuelle Wurzel).
+
+## 6.12 Schärfe prüfen (N11)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant UI as UI-Thread (logic)
+    participant R as lumen-catalog-read
+    participant S as lumen-sharp-batch
+    participant W as lumen-catalog-w
+
+    UI->>R: sharpness_candidates(Ansicht)
+    R-->>UI: SharpnessCandidates{items, valid}
+    UI->>UI: Rückfrage „480 Bilder, etwa 12 Minuten“
+    UI->>S: start(Kandidaten)
+    loop je Bild, eins zugleich
+        UI->>S: set_paused(Lupe/Vergleich/Export), set_max_threads(background_workers)
+        S->>S: judge_file: open_read, voller Decode, estimate_noise, measure, trim
+        S-->>UI: Measured{id, rec} oder Failed{id}, Progress
+        UI->>W: set_sharpness(id, rec)
+    end
+    S-->>UI: Finished{done, failed, total, cancelled}
+```
+
+Der Lauf prüft nur Bilder ohne gültiges Urteil. Ein Bild zugleich, Thread-Deckel aus dem
+CPU-Budget (1 bei Interaktion); unter offener Lupe, offenem Vergleich und laufendem Export hält er nach
+dem aktuellen Bild an. Unlesbare, fehlende und Offline-Dateien zählen als Fehler, der Lauf bricht
+nicht ab. `set_sharpness` schreibt nur die `sharp_*`-Spalten mit Größe, mtime und Hash aus der
+Kandidatenzeile; ändert sich die Datei, ist das Urteil ungültig. Beenden während des Laufs fragt nach
+und bricht ihn ab; gespeicherte Urteile bleiben.
+
 ## Quellen
 
+- N11 Workflow: [2026-12-20-n11-workflow-design.md](../../superpowers/specs/2026-12-20-n11-workflow-design.md),
+  Ledger [2026-12-20-n11-ledger.md](../../superpowers/plans/2026-12-20-n11-ledger.md)
 - Desktop-Spec: [2026-11-27-desktop-native-rust-design.md](../../superpowers/specs/2026-11-27-desktop-native-rust-design.md)
 - N3 Editor-UI: [2026-11-30-n3-editor-ui-design.md](../../superpowers/specs/2026-11-30-n3-editor-ui-design.md)
 - N5 Detail: [2026-12-04-n5-detail-design.md](../../superpowers/specs/2026-12-04-n5-detail-design.md)

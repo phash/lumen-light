@@ -119,6 +119,11 @@ gesetzt — pytest läuft sonst gegen 429er.
 | `desktop/app/lumen/src/loupe/` | N7: Lupe (`app.rs` Verdrahtung, `open.rs` Thread `lumen-loupe-open`, `prep.rs` `lumen-loupe-prep`/`-sharp`, `prefetch.rs`, `zoom.rs`, `sharpness.rs`, `ui.rs`), Vergleich (`compare.rs`, `compare_app.rs`) |
 | `desktop/app/lumen/src/ui/{preset_dialog,step_checkboxes,batch_apply,suggestion,library_compare}.rs` + `src/app/batch.rs` | N7: Preset-Dialog, Schritt-Checkboxen, Batch-Dialog/Toast, Smart-Suggestion, Vergleichsansicht |
 | `desktop/tools/bench/src/{loupe,catalog_batch}.rs` + `desktop/app/lumen/src/diag_loupe.rs` | N7: Lupen-Gates, `catalog-batch`-Gate, `LUMEN_DIAG=loupe` |
+| `desktop/crates/lumen-catalog/migrations/` | Katalog-Migrationen (Desktop, `KNOWN_VERSION` 4): `001_init.sql` (N6) → `002_presets.sql` (N7) → `003_marketplace.sql` (N9) → `004_sharpness.sql` (N11: `images.sharp_*`, Urteil des Schaerfe-Checks) |
+| `desktop/crates/lumen-sidecar/src/app_dirs.rs` + `desktop/app/lumen/src/storage.rs` | N11: `StorageRoots`/`resolve_roots` (Env > `[storage] dir` > Plattform), `start_mode` (`MustExist`/`AwaitFolder`), `FolderPurpose`, Ablehnungstexte |
+| `desktop/crates/lumen-catalog/src/lumen_dir.rs` | N11: Zielpruefung des Lumen-Ordners (`check_target`, `check_move_target`) und Verschieben (`plan_move`, `copy_and_verify`, `finish_move`, `discard_move`, `delete_moved_parts_except`) |
+| `desktop/app/lumen/src/{sharp_batch.rs,app/sharp.rs,ui/sharp_dialog.rs,library/sharpness_mark.rs}` + `desktop/crates/lumen-gpu/src/sharpness.rs` | N11: Schaerfe-Lauf `lumen-sharp-batch`, Rueckfrage, Rahmen/Symbol; `judge_file`, `verdict_stats`, `SHARP_MIN_BLOCKS` |
+| `desktop/packaging/windows/lumen.nsi` + `desktop/scripts/nsis-test.sh` + `desktop/.win-test-install/oem/install.bat` | N10/N11: NSIS-Setup mit Installationsart, Regeln + Probe-Kompilat, VM-Installationstest |
 
 ## Desktop (Phase N)
 
@@ -481,6 +486,50 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   `schemas/fixtures/releases/`), `builtin.help.check_update`. Plan + Ledger
   `docs/superpowers/plans/2026-12-20-n10-packaging.md`, `...-n10-ledger.md`, Spec
   `docs/superpowers/specs/2026-12-19-n10-packaging-design.md` (Nachtrag „Umsetzung“).
+- **Workflow (N11)**: **Lumen-Ordner** = `data_dir` (`catalog.sqlite`, `catalog.lock`, `backups/`, `sidecars/`) +
+  `cache_dir` = `<dir>/cache`; nicht darin `settings.toml`/Schluesselbund. Eine Aufloesung beim Start:
+  `lumen_sidecar::app_dirs::storage_roots(setting) -> StorageRoots { data_dir, cache_dir, data_source, cache_source }`
+  (je Wurzel Env > `settings.toml` `[storage] dir` (absolut) > Plattform, `RootSource`), danach
+  `storage::start_mode(roots, eligible)`: Einstellung -> `OpenMode::MustExist` (fehlt der Ordner = Seite „Lumen-Ordner
+  nicht erreichbar“ `catalog-missing` mit Erneut versuchen/Anderen Ordner/Beenden, **nichts wird angelegt**), Env ->
+  `CreateIfMissing` (ausser Cache aus Einstellung auf fehlendem Ordner), Plattform ohne Katalog beim echten ersten Start
+  -> `AwaitFolder` (Onboarding-Seite „Lumen-Ordner“ zuerst, Esc/Ueberspringen = Standardort). `data_dir` geht an
+  IoWorker/Export erst nach `Opened`, wenn MustExist/AwaitFolder (Pre-Flight F1). `Catalog::open_with_mode`,
+  `CatalogOpener`/`FakeCatalogOpener`, `AppDeps.volumes` (Fake-Volumes in Tests, nie `LUMEN_CARD_ROOTS`).
+  Pruefung `lumen_catalog::lumen_dir::check_target`/`check_move_target` (InsideCurrent auch im Cache, Karte, Netz,
+  nicht leer, fremder/neuerer Katalog, Schreibprobe `.lumen-probe-*`; Kurzlaeufer `lumen-dir-check`). **Verschieben**
+  `builtin.file.move_lumen_folder` (aus bei Env-Wurzeln, ohne Katalog, unter Lupe): `work_in_flight()` vor dem Dialog und
+  vor dem Kopieren, Platz = Groesse + 10 %, Thread `lumen-dir-move` (`plan_move`/`copy_and_verify` SHA-256 + erneutes
+  Lesen + `integrity_check`/`finish_move`, Temp `.lumen-move-tmp`, Abbruch/Fehler -> `discard_move` + alter Katalog
+  `MustExist`), dann `[storage] dir`/`moved_from`/`moved_from_cache` + Neustart (`LUMEN_RESTART_VIEW=library`, ohne
+  `LUMEN_RESTARTS`); Hinweis „Alte Daten löschen“ auf `lumen-dir-clean` (`delete_moved_parts_except`, schont aktuelle
+  Wurzeln). **Lupe/Vergleich** sind Bereiche (`CentralPanel`, AccessKit `Region`, kein Modal) unter `lumen-menu`/
+  `lumen-view-tabs`; unter Lupe/Vergleich gilt die Positivliste `commands::MENU_UNDER_OVERLAY` (11 Befehle), Reiter
+  Editor = Lupenbild (`loupe_edit`), Bibliothek/Marketplace schliessen per `LoupeReq::LeaveFor`. **Schaerfe pruefen**
+  (`builtin.library.sharpness_check`, Thread `lumen-sharp-batch`, Port `SharpBatchPort`/`FakeSharp`): Kandidaten ueber
+  `Catalog::sharpness_candidates`, Rueckfrage mit Dauer (`SHARP_EST_MS_PER_IMAGE` 1 500), ein Bild zugleich,
+  `lumen_gpu::sharpness::judge_file` (open_read, voller Decode, `estimate_noise`, `measure_with_threads` 1600 px, trim),
+  Thread-Deckel `background_workers()` (1 bei Interaktion), Pause bei Lupe/Vergleich/Export, Fehler zaehlen,
+  `Catalog::set_sharpness` (nur `sharp_*`, nie XMP/Meta). Urteil `SharpnessVerdict` = groesster 4-Nachbar-Cluster
+  von Bloecken >= `HEAT_HI` (5,0) >= `SHARP_MIN_BLOCKS` (4, **vorlaeufig**, nur Korpus kalibriert), sonst unscharf,
+  ohne Struktur `unknown`; **Migration `004_sharpness.sql`** (`KNOWN_VERSION` 4, `images.sharp_verdict/_version/_size/
+  _mtime_ns/_sha256/_at`), gueltig nur bei `SHARPNESS_VERDICT_VERSION` und gleichem Inhalts-Hash (beide da) bzw.
+  Groesse+mtime (`sharp_valid_sql` = `sharpness_state`, Pre-Flight F12). Regel geaendert = Version erhoehen. Filter
+  `[library.filter] sharpness` alle/scharf/unscharf/ungeprueft, Rahmen (2 x 2 px innen, ueber dem Label-Balken) +
+  Haken/Kreuz `tile-{id}-sharpness`, Liste nur Symbol. Kalibrieren: `lumen-bench sharpness-calib ORDNER [--labels TSV]`
+  (Schwelle `HEAT_LO..=HEAT_HI` x `min_blocks` 1..=32), Bericht `lumen-bench sharp-batch DATEI --runs 5` (in `ci.sh`,
+  `BERICHT sharp_batch_ms_p50/p95 vmhwm_mb`, Ziel < 850 MB). **Installer**: eigene nsDialogs-Seite Installationsart
+  (MultiUser.nsh geht nicht mit `RequestExecutionLevel user`), „Für alle“ = `$PROGRAMFILES64\Lumen` + HKLM
+  (`SetRegView 64`, `SHCTX`), UAC per `ExecShellWait runas` auf sich selbst `/AllUsers /S [/Desktop] /D=`, „Lumen
+  starten“ ueber explorer.exe; Schalter `/S` (behaelt Art der einzigen Installation, sonst nur fuer mich), `/AllUsers`,
+  `/CurrentUser`, `/Desktop`, `/D=`; **Exit 0 ok, 2 Lumen laeuft, 3 andere Art nicht entfernt/nicht entfernbar, 4
+  Adminrechte fehlen bei `/S`**; Artwechsel entfernt erst im Abschnitt Install, Exit-Code + Schluessel geprueft.
+  Regeln `desktop/scripts/nsis-test.sh` (Gate `ops`, Probe-Kompilat `makensis -WX`). VM-Test
+  `.win-test-install/oem/install.bat` Schritte 0 und 10–17 (`tb-win run lumen-n11-install … --timeout 40`); die golden-
+  Platte hat UAC aus (`EnableLUA=0`), UAC nur von Hand. **`.bat`/`.cmd` unter `desktop/` nur CRLF** (`.gitattributes`,
+  `win_check_crlf` in `build-windows.sh`/`release-windows.sh`/`release-test.sh`): mit LF springt `cmd.exe` Marken
+  still nicht an. Plan + Ledger `docs/superpowers/plans/2026-12-20-n11-workflow.md`, `...-n11-ledger.md`, Spec
+  `docs/superpowers/specs/2026-12-20-n11-workflow-design.md` (Nachtrag „Umsetzung“).
 - **Begleitdatei `.lumen`** (`lumen-sidecar`): `<exakter Dateiname>.lumen` neben dem Foto (z. B.
   `DSC_0001.NEF.lumen`), nie `.xmp`. Inhalt = `lumenSidecar: 1`, `writer`, `savedAt`, `image` (`path`, `fileName`,
   `size`, SHA-256-`fingerprint`), `editState` (Web-Edit-State); Schema `schemas/lumen-sidecar.schema.json` (Repo-Wurzel, Builder-Ruling 1,
@@ -645,7 +694,7 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   (N4: 84 Testbinaries, kittests auf WARP ~10 min; mit 30 min kam kein Ergebnis; N5: 91 Testbinaries,
   ~48 min gesamt, `install.bat` schreibt Zeiten je Binary nach `share/progress.log`; N6: 135 Testbinaries,
   `lumen-catalog`-Tests dynamisch aus `crates/lumen-catalog/tests/*.rs`, Katalog-Selbsttest mit
-  `subst K: C:\lumen-card` als Karte und 10 000 Dateien in `C:\lumen-watch` fuer `watcher_start_ms`; N9: 185 Testbinaries inkl. `lumen-net`, VM ~80 min -> `--timeout 100`). `build-windows.sh`
+  `subst K: C:\lumen-card` als Karte und 10 000 Dateien in `C:\lumen-watch` fuer `watcher_start_ms`; N9: 185 Testbinaries inkl. `lumen-net`, VM ~80 min -> `--timeout 100`; N11: 196, ~67 min). `build-windows.sh`
   bricht ab, wenn ein Binary aus `PFLICHT_TESTS` fehlt, und schreibt `goldens-png.expected` (78 PNGs),
   das `install.bat` einzeln prueft. Build mit `CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
   CARGO_PROFILE_TEST_DEBUG=0` (Platte).
@@ -844,9 +893,22 @@ die Playwright-E2E des Webs nicht.
 
 - **Phase N (Desktop, Rust)**: je Meilenstein Status, Branch und offene Entscheidungen; Messwerte und Verlauf stehen
   im jeweiligen Ledger `docs/superpowers/plans/<datum>-n<x>-ledger.md`, Technik im Abschnitt „Desktop“ oben.
+  - **N11** Workflow: Installer „Nur für mich“/„Für alle“ (UAC nur dafuer, Exit 0/2/3/4), Lumen-Ordner `[storage] dir`
+    (Start ohne Ordner, Seite „nicht erreichbar“, Onboarding-Seite, Verschieben mit Pruefsummen + Neustart), Lupe/
+    Vergleich unter der Menueleiste (`MENU_UNDER_OVERLAY`), Schaerfe pruefen (`lumen-sharp-batch`, Migration 004, Filter,
+    Rahmen/Symbol): Umsetzung fertig 2026-12-21 (Plan Tasks 1–14), Branch `feat/n11`, nicht gepusht.
+    Voller `ci.sh` 2026-12-21 gruen (Lauf 2; Lauf 1 rot nur am bekannten Zeit-Test `sidecar_sync::eigenes_schreiben_kein_abgleich`), Windows-VM
+    `GESAMT FAILED=0` (196 Testbinaries, Lauf 3), Installer-VM `GESAMT FAILED=0`; Bericht `sharp_batch` p50 1 476 ms, p95 1 507 ms, VmHWM 417 MB (`ci.sh` Lauf 2).
+    Ledger `2026-12-20-n11-ledger.md`.
+    Offen bei Manuel: Handabnahme Windows (UAC „Für alle“ und abgelehnte UAC, Deinstallation „für alle“ als
+    Standardbenutzer, „Lumen starten“ nicht erhoeht, auch nach UAC eines anderen Admin-Kontos, Exit 4/3 ohne Rechte,
+    Lumen-Ordner auf `D:` waehlen und verschieben); Kalibrierung mit 20–40 eigenen markierten Bildern oder Bestaetigung
+    des Korpus (`SHARP_MIN_BLOCKS` 4 vorlaeufig); Review der erfundenen UI-Texte; Job-Hinweis unter der Lupe; drei
+    Zeit-Flakes `sidecar_sync::eigenes_schreiben_kein_abgleich`, `catalog_threads`, `thumb_render` (WARP) annehmen oder
+    beheben (Empfehlung: `sidecar_sync` vor dem Merge beheben).
   - **N10** Paketierung (AppImage, `.deb`, NSIS-Setup, PKGBUILD `lumen-bin`, `release.sh build|publish`), Onboarding,
     Update-Hinweis (Opt-in), Fenster-Icon, Download-Seite mit `.deb`: Umsetzung fertig 2026-12-20 (Plan Tasks 1–13),
-    Branch `feat/n10-packaging`, nicht gepusht, Publish offen. Release-Lauf auf testbox gruen (PARTIAL, Branch),
+    gemergt (#94), Publish offen. Release-Lauf auf testbox gruen (PARTIAL, Branch),
     `n10-install-test.sh` deb/appimage (testbox) und appimage/pkgbuild (CachyTop, `makepkg -f`) gruen, Windows-VM
     `GESAMT FAILED=0`, `build-windows.sh` nach Umbau gruen (190 Testbinaries), voller `ci.sh` 2026-12-20 rot nur bei
     `sharpness_ms` 205,75 (Ursache nicht belegt; beim Start war ein fremder Slot aktiv), Wiederholung auf ruhiger

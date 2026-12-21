@@ -27,6 +27,7 @@
 # der Katalog-Selbsttest prueft loupe_tile_hash, presets_default und batch_applied.
 # N9 (Task 15): Testbinaries von lumen-net (alle Pflicht ausser e2e_stack, der braucht den
 # echten Stack und laeuft nur ueber desktop/scripts/n9-e2e.sh) und die Marketplace-Tests der App.
+# N11 (Task 14): Testbinaries fuer Lumen-Ordner, Verschieben, Onboarding und Schaerfe-Lauf sind Pflicht.
 # Kein Test fasst den echten Schluesselbund an (Attrappe FakeSlot); unter Windows wird der
 # Credential-Manager-Pfad (keyring windows-native) nur gebaut.
 set -euo pipefail
@@ -40,6 +41,7 @@ SHARE="$DESKTOP/.win-test/share"
 # shellcheck source=release-common.sh disable=SC1091
 source "$DESKTOP/scripts/release-common.sh"
 win_toolchain || exit 1
+win_check_crlf "$DESKTOP/.win-test/oem/install.bat" || exit 1
 
 cd "$DESKTOP"
 
@@ -102,7 +104,12 @@ PFLICHT_TESTS=(lumen-gpu_variants lumen-gpu_masks_stage lumen-gpu_mask_coeffs lu
     lumen-catalog_presets lumen-catalog_batch lumen-catalog_edits
     lumen_loupe lumen_loupe_prefetch lumen_loupe_zoom lumen_loupe_sharpness lumen_compare
     lumen_preset_dialog lumen_preset_yaml lumen_batch_apply lumen_suggestion lumen_editor_loupe_1to1
-    lumen_marketplace_ui lumen_marketplace_account lumen_marketplace_publish)
+    lumen_marketplace_ui lumen_marketplace_account lumen_marketplace_publish
+    # N11: Schaerfe-Urteil, Lumen-Ordner (Aufloesung, Start ohne Ordner, Verschieben),
+    # Onboarding-Seite Lumen-Ordner, Schaerfe-Lauf und -Filter in der Bibliothek.
+    # lumen-catalog_lumen_dir und lumen-catalog_sharpness kommen ueber die Schleife unten.
+    lumen-gpu_sharpness_verdict lumen-sidecar_app_dirs
+    lumen_storage_move lumen_sharp_batch lumen_library_sharpness lumen_library_start lumen_onboarding)
 # N7: batch_vectors.json (lumen-catalog) ist per include_str! eingebettet, keine Kopie.
 # N6: jede Testdatei von lumen-catalog ist Pflicht (Volumes, Kartenerkennung,
 # Watcher, XMP und Kamera-Import laufen unter Windows anders als unter Linux).
@@ -204,6 +211,12 @@ cp -r app/lumen/src "$SHARE/repo/desktop/app/lumen/"
 mkdir -p "$SHARE/repo/desktop/app/lumen/tests" "$SHARE/repo/docs/superpowers/specs"
 cp -r app/lumen/tests/fixtures "$SHARE/repo/desktop/app/lumen/tests/"
 cp "$REPO/docs/superpowers/specs/2026-12-05-n6-catalog-design.md" "$SHARE/repo/docs/superpowers/specs/"
+# N10 (erst in N11 Task 14 in der VM gelaufen): lumen-net releases_fixtures liest
+# schemas/fixtures/releases, App desktop_entry die .desktop-Vorlage, App icon die Icon-Dateien.
+mkdir -p "$SHARE/repo/schemas/fixtures" "$SHARE/repo/desktop/packaging/linux" "$SHARE/repo/desktop/packaging"
+cp -r "$REPO/schemas/fixtures/releases" "$SHARE/repo/schemas/fixtures/"
+cp packaging/linux/lumen.desktop.in "$SHARE/repo/desktop/packaging/linux/"
+cp -r packaging/icons "$SHARE/repo/desktop/packaging/"
 # Erwartete SKIP-Zeilen unter Windows (Ruling 17): jede Zeile genau einmal,
 # install.bat vergleicht die gezaehlten Zeilen damit.
 grep -rhoE 'SKIP [A-Za-z0-9_/]+ \(Windows\)' crates app | sort >"$SHARE/repo/windows-skips.expected"

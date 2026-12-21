@@ -240,36 +240,29 @@ fn swipe(ui: &Ui, bereich: Rect, acc: &mut ([f32; 2], f64)) -> Option<LoupeActio
     a
 }
 
-/// Zeichnet die Lupe als Vollbild-Modal. Kein Klick neben die Karte
-/// schliesst sie; Esc laeuft ueber `builtin.escape`.
+/// Zeichnet die Lupe als Bereich unter Menueleiste und Reitern (N11), in
+/// der Restflaeche des `ui`. Esc laeuft ueber `builtin.escape`.
 pub fn show(
-    ctx: &egui::Context,
+    ui: &mut Ui,
     m: &LoupeModel<'_>,
     picker: &mut PickerState,
     swipe_acc: &mut ([f32; 2], f64),
 ) -> LoupeOut {
     let mut out = LoupeOut::default();
-    let flaeche = ctx.content_rect().shrink(8.0);
     let titel = format!("{}{}", strings::LOUPE_TITLE_PREFIX, m.file_name);
-    egui::Modal::new(Id::unique("lumen-loupe"))
+    egui::CentralPanel::default()
         .frame(
             egui::Frame::new()
                 .fill(theme::STONE_950)
                 .inner_margin(egui::Margin::same(8)),
         )
-        .show(ctx, |ui| {
-            let innen = flaeche.shrink(8.0);
-            ui.set_min_size(innen.size());
-            ui.set_max_size(innen.size());
-            let t = titel.clone();
+        .show(ui, |ui| {
             let r = ui.scope_builder(UiBuilder::new().sense(Sense::hover()), |ui| {
                 inhalt(ui, m, picker, swipe_acc, &mut out);
             });
             r.response
-                .widget_info(move || WidgetInfo::labeled(Role::Dialog, true, t.as_str()));
+                .widget_info(move || WidgetInfo::labeled(Role::Region, true, titel.as_str()));
             a11y::set_test_id(ui.ctx(), r.response.id, ids::LOUPE);
-            ui.ctx()
-                .accesskit_node_builder(r.response.id, egui::accesskit::Node::set_modal);
         });
     out
 }
@@ -508,7 +501,7 @@ fn inhalt(
             }
         });
         a11y::set_group(ui.ctx(), leiste.response.id, strings::LOUPE_RATE_GROUP);
-        // Ansage-Region im Dialog (Spec „Ansage-Region“).
+        // Ansage-Region im Bereich (Spec „Ansage-Region“).
         announce::show_library(ui, ganz, m.announce);
     });
     karte

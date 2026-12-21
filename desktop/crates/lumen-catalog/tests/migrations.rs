@@ -41,10 +41,15 @@ fn n6_inhalt(conn: &Connection) -> Vec<String> {
             .prepare(&format!("SELECT * FROM {t} ORDER BY rowid"))
             .unwrap();
         let n = st.column_count();
+        // N11-Spalten (Migration 004) gehoeren nicht zum N6-Inhalt; sie
+        // prueft `migration_003_nach_004`.
+        let n6: Vec<usize> = (0..n)
+            .filter(|&i| !st.column_name(i).unwrap().starts_with("sharp_"))
+            .collect();
         let zeilen: Vec<String> = st
             .query_map([], |r| {
                 let mut z = Vec::with_capacity(n);
-                for i in 0..n {
+                for &i in &n6 {
                     let v: rusqlite::types::Value = r.get(i)?;
                     z.push(format!("{v:?}"));
                 }
@@ -199,8 +204,8 @@ fn pruefe_002(conn: &Connection) {
 
 #[test]
 fn migration_001_nach_002_leer_und_befuellt() {
-    assert_eq!(KNOWN_VERSION, 3);
-    assert_eq!(MIGRATIONS.len(), 3);
+    assert_eq!(KNOWN_VERSION, 4);
+    assert_eq!(MIGRATIONS.len(), 4);
     assert_eq!(MIGRATIONS[1].0, 2);
 
     // Leer.
@@ -258,6 +263,93 @@ fn migration_001_nach_002_leer_und_befuellt() {
     // Zweites Oeffnen: keine weitere Migration, keine neue Sicherung.
     drop(conn);
     let (_conn, info) = open_db(&paths, T0 + 3_000).unwrap();
+    assert_eq!(info.migrated_from, None);
+    assert_eq!(info.backup, None);
+}
+
+const SCHAERFE_SPALTEN: [&str; 6] = [
+    "sharp_verdict",
+    "sharp_version",
+    "sharp_size",
+    "sharp_mtime_ns",
+    "sharp_sha256",
+    "sharp_at",
+];
+
+fn spalten(conn: &Connection, tabelle: &str) -> Vec<String> {
+    let mut st = conn
+        .prepare(&format!("SELECT name FROM pragma_table_info('{tabelle}')"))
+        .unwrap();
+    st.query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[test]
+fn migration_003_nach_004() {
+    assert_eq!(KNOWN_VERSION, 4);
+    assert_eq!(MIGRATIONS[3].0, 4);
+
+    let t = TempDir::new("mig-004");
+    let paths = t.paths();
+    let (conn, info) = open_db_with(&paths, T0, &MIGRATIONS[..3]).unwrap();
+    assert!(info.created);
+    assert_eq!(user_version(&conn), 3);
+    conn.execute_batch(
+        "INSERT INTO volumes (kind, identity, last_mount_path, last_seen_at)
+           VALUES ('fixed', 'path:/fotos', '/fotos', 5);
+         INSERT INTO folders (volume_id, rel_path, is_root) VALUES (1, '2026', 1);
+         INSERT INTO images (folder_id, file_name, name_key, size, mtime_ns, sort_time,
+           imported_at, rating, color_label, flag, content_sha256)
+           VALUES (1, 'a.NEF', x'0161', 10, 11, 12, 13, 4, 'red', 'pick', zeroblob(32));",
+    )
+    .unwrap();
+    let vorher = n6_inhalt(&conn);
+    drop(conn);
+
+    let (conn, info) = open_db(&paths, T0 + 1_000).unwrap();
+    assert_eq!(info.migrated_from, Some(3));
+    let b = info.backup.clone().unwrap();
+    assert_eq!(b, paths.backups().join("catalog-v3-20261206-120001.sqlite"));
+    assert!(b.exists());
+    assert_eq!(user_version(&conn), 4);
+    let cols = spalten(&conn, "images");
+    for c in SCHAERFE_SPALTEN {
+        assert!(cols.iter().any(|x| x == c), "Spalte {c} fehlt: {cols:?}");
+        let null: bool = conn
+            .query_row(&format!("SELECT {c} IS NULL FROM images"), [], |r| r.get(0))
+            .unwrap();
+        assert!(null, "{c} nach der Migration NULL");
+    }
+    // Bisherige Spalten und Werte unveraendert.
+    assert_eq!(n6_inhalt(&conn), vorher);
+
+    // CHECKs der neuen Spalten.
+    assert!(
+        conn.execute("UPDATE images SET sharp_verdict = 'blurry'", [])
+            .is_err()
+    );
+    assert!(
+        conn.execute("UPDATE images SET sharp_sha256 = zeroblob(31)", [])
+            .is_err()
+    );
+    for v in ["sharp", "unsharp", "unknown"] {
+        conn.execute("UPDATE images SET sharp_verdict = ?1", [v])
+            .unwrap();
+    }
+    conn.execute("UPDATE images SET sharp_sha256 = zeroblob(32)", [])
+        .unwrap();
+    drop(conn);
+
+    // Sicherung bleibt v3 ohne die neuen Spalten.
+    let alt = Connection::open(&b).unwrap();
+    assert_eq!(user_version(&alt), 3, "Sicherung bleibt v3");
+    assert!(!spalten(&alt, "images").iter().any(|x| x == "sharp_verdict"));
+    drop(alt);
+
+    // Zweites Oeffnen: keine weitere Migration, keine neue Sicherung.
+    let (_conn, info) = open_db(&paths, T0 + 2_000).unwrap();
     assert_eq!(info.migrated_from, None);
     assert_eq!(info.backup, None);
 }

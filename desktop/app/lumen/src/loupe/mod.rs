@@ -67,6 +67,10 @@ pub enum LoupeReq {
     /// flushen, Lupe am Bild des Editors sofort 1:1 am sichtbaren Ausschnitt
     /// oeffnen; Schliessen kehrt in den Editor zurueck.
     FromEditor,
+    /// Reiter bzw. Menue „Bibliothek“/„Marketplace“ bei offener Lupe oder
+    /// offenem Vergleich (N11 Task 7): erst schliessen, dann die Ansicht
+    /// wechseln (`leave_overlay_for`).
+    LeaveFor(crate::view::View),
 }
 
 /// Platz des aktuellen Bildes; die Nachbarn liegen in `NEIGHBOR_SLOTS`,

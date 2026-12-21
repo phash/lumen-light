@@ -2,8 +2,14 @@
 
 use std::path::PathBuf;
 
+/// Laufzeit-Pfad ueber `LUMEN_REPO_ROOT` (Windows-VM: Repo-Spiegel in `share/repo`),
+/// sonst relativ zum Crate (CLAUDE.md: nie direkt `CARGO_MANIFEST_DIR`).
 fn icon_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../packaging/icons")
+    let root = match std::env::var_os("LUMEN_REPO_ROOT") {
+        Some(p) if !p.is_empty() => PathBuf::from(p),
+        _ => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.."),
+    };
+    root.join("desktop/packaging/icons")
 }
 
 #[test]

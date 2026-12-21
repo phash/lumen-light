@@ -115,6 +115,17 @@ write_licenses() { # <ziel> <linux|windows>
 }
 
 # ---------------------------------------------------------------- Windows (cargo-xwin)
+
+# VM-Skripte (oem/install.bat) muessen CRLF haben: mit LF findet cmd.exe Sprungmarken nicht
+# zuverlaessig, `call :marke` kehrt dann still zurueck (N11 Task 13). .gitattributes setzt
+# eol=crlf, git zeigt eine LF-Arbeitskopie aber als sauber: darum hier pruefen.
+win_check_crlf() { # <datei>
+    [[ -f "$1" ]] || { echo "$1 fehlt" >&2; return 1; }
+    if LC_ALL=C grep -q $'[^\r]$\|^$' "$1"; then
+        echo "$1: Zeile ohne CRLF (cmd.exe findet Sprungmarken nur mit CRLF sicher)" >&2
+        return 1
+    fi
+}
 # Gemeinsam fuer build-windows.sh und release-windows.sh (N10 Task 10).
 
 # clang-cl & Co. liegen bei Ubuntu nur unter /usr/lib/llvm-<n>/bin: PATH ergaenzen,

@@ -45,7 +45,9 @@ pub mod render;
 pub mod selftest;
 pub mod session;
 pub mod settings;
+pub mod sharp_batch;
 pub mod start_state;
+pub mod storage;
 pub mod strings;
 pub mod theme;
 pub mod thumb_jobs;
@@ -71,18 +73,6 @@ pub fn renderer_from(cc: &eframe::CreationContext<'_>) -> Option<render::WgpuRen
         Arc::new(gpu),
         Arc::clone(&rs.renderer),
     ))
-}
-
-/// Katalog im Datenordner oeffnen (asynchron, Ergebnis per `poll`); ohne
-/// Daten- oder Cache-Ordner laeuft die App ohne Bibliothek.
-fn open_catalog(ctx: &egui::Context) -> Option<Box<dyn catalog_bridge::CatalogPort>> {
-    let paths = lumen_catalog::CatalogPaths {
-        data_dir: lumen_sidecar::app_dirs::data_dir()?,
-        cache_dir: lumen_sidecar::app_dirs::cache_dir()?,
-    };
-    let ctx = ctx.clone();
-    let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
-    Some(Box::new(lumen_catalog::Catalog::open(paths, notify)))
 }
 
 /// GPU-Scheduler auf der Uhr der App und (mit Katalog) der Hintergrund-
@@ -122,14 +112,46 @@ pub fn run(args: cli::Args, env: lifecycle::StartEnv) -> eframe::Result {
             };
             let clock: Arc<dyn clock::Clock> = Arc::new(clock::SystemClock::new());
             let registry = Arc::new(lumen_raw::DecoderRegistry::with_builtin());
-            let catalog = open_catalog(&cc.egui_ctx);
-            let thumbs = thumb_deps(
-                &renderer,
-                &clock,
-                &registry,
-                &cc.egui_ctx,
-                catalog.is_some(),
+            // Eine Aufloesung der Wurzeln fuer die ganze Sitzung (N11, Spec
+            // „Lumen-Ordner“): Env > `[storage] dir` > Plattform je Wurzel.
+            let settings_path = settings::Settings::default_path();
+            // Defekt oder unlesbar: `[storage]` nachsichtig bzw. aus der
+            // `.bak` (`load_checked`), nie Anlegen am Standard (storage-2).
+            let (geladen, warnung, _) = settings::Settings::load_checked(settings_path.as_deref());
+            let roots = lumen_sidecar::app_dirs::storage_roots(geladen.storage.dir.as_deref());
+            // N11: erst oeffnen, wenn der Ort feststeht; mit gesetzter
+            // Einstellung nie anlegen (`storage::start_mode`).
+            let eligible = settings_path.is_some() && env.diag.is_none();
+            let damaged = warnung.is_some();
+            let mode = roots
+                .as_ref()
+                .map(|r| storage::start_mode(r, eligible, damaged));
+            let opener = catalog_bridge::SystemCatalogOpener {
+                ctx: cc.egui_ctx.clone(),
+            };
+            let catalog = match (&roots, mode) {
+                (Some(r), Some(storage::StartMode::Open(m))) => {
+                    Some(catalog_bridge::CatalogOpener::open(&opener, r, m))
+                }
+                _ => None,
+            };
+            // Ausweichordner erst nach `Opened`, solange der Ordner fehlen
+            // darf (Pre-Flight F1): so entsteht kein `sidecars/` auf einer
+            // fehlenden Platte. `LumenApp` setzt ihn beim `Opened` nach.
+            let withhold = matches!(
+                mode,
+                Some(
+                    storage::StartMode::AwaitFolder
+                        | storage::StartMode::Open(lumen_catalog::OpenMode::MustExist)
+                )
             );
+            let data_dir = roots
+                .as_ref()
+                .filter(|_| !withhold)
+                .map(|r| r.data_dir.clone());
+            // Auch bei `AwaitFolder` mit Hintergrund-Renderer: er fasst keine
+            // Datei an, `lumen-thumb-io` startet erst nach `Opened`.
+            let thumbs = thumb_deps(&renderer, &clock, &registry, &cc.egui_ctx, roots.is_some());
             // Export-Thread `lumen-export` (N8): geteiltes Geraet, derselbe
             // Scheduler wie die Vorschaubilder.
             let export = {
@@ -140,17 +162,27 @@ pub fn run(args: cli::Args, env: lifecycle::StartEnv) -> eframe::Result {
                     Arc::clone(&thumbs.sched),
                     Arc::clone(&registry),
                     catalog_bridge::system_cpu_budget(),
-                    lumen_sidecar::app_dirs::data_dir(),
+                    data_dir.clone(),
                     notify,
                 )) as Box<dyn export_worker::ExportBackend>
+            };
+            // Schaerfe-Pruefung `lumen-sharp-batch` (N11): wartet ohne Auftrag.
+            let sharp = {
+                let ctx = cc.egui_ctx.clone();
+                let notify: lumen_raw::Notify = Arc::new(move || ctx.request_repaint());
+                Box::new(sharp_batch::SharpBatch::spawn(
+                    Arc::clone(&registry),
+                    notify,
+                )) as Box<dyn sharp_batch::SharpBatchPort>
             };
             let thumbs = Some(thumbs);
             let deps = AppDeps {
                 renderer,
                 clock,
                 registry,
-                data_dir: lumen_sidecar::app_dirs::data_dir(),
-                settings_path: settings::Settings::default_path(),
+                data_dir,
+                roots,
+                settings_path,
                 start: args,
                 proxy_edge_override: None,
                 open_tweak: None,
@@ -161,9 +193,12 @@ pub fn run(args: cli::Args, env: lifecycle::StartEnv) -> eframe::Result {
                 restart_view: env.restart_view,
                 diag: env.diag,
                 catalog,
+                catalog_opener: Some(Box::new(opener)),
+                volumes: None,
                 reveal: Some(Arc::new(open_ui::SystemReveal)),
                 thumbs,
                 export: Some(export),
+                sharp: Some(sharp),
                 loupe_open: None,
                 // N9: Thread `lumen-net` erst beim ersten Auftrag; Adresse
                 // setzt `LumenApp::new` aus `[net] server`.

@@ -7,7 +7,7 @@ wichtigsten Module. Laufzeitabläufe stehen in der
 Fehlerbehandlung und Barrierefreiheit in den
 [Querschnittlichen Konzepten](08-querschnittliche-konzepte.md).
 
-Stand: Branch `feat/desktop-n7` (Phasen N0 bis N8).
+Stand: Branch `feat/n11` (Phasen N0 bis N11).
 
 ## 5.1 Whitebox Gesamtsystem (Ebene 1)
 
@@ -217,7 +217,7 @@ Fragment-Shaders aus `frontend/src/editor/shaders.ts` nach WGSL.
 | `sched` | `GpuScheduler`, `Admit`, `submit_background_or_stop` |
 | `thumb` | `ThumbRenderer`, `ThumbJob`: entwickelte Vorschaubilder im Hintergrund |
 | `export` | `ExportRenderer::render` in Kacheln, `source_window`, 16-bit-Readback (`half_to_u16`) |
-| `sharpness`, `sharpness_overlay` | Schärfemessung und Schärfe-Overlay der Lupe (N7) |
+| `sharpness`, `sharpness_overlay` | Schärfemessung und Schärfe-Overlay der Lupe (N7); seit N11 `measure_with_threads` (Thread-Deckel), Urteil `verdict_stats`/`verdict` (`SHARP_MIN_BLOCKS`) und `judge_file` (Datei → Urteil auf der CPU, für `lumen-sharp-batch`) |
 | `histogram`, `readback`, `timer` | Histogramm per Compute-Shader, asynchroner Readback, `GpuTimer` für `core_p95` |
 | `frame_sets`, `adapter`, `half`, `error` | Frame-Sets der Gates, Adapter-Beschreibung, Float16, `GpuError` |
 
@@ -301,13 +301,19 @@ graph LR
 | `thumbs` | `ThumbCache` (`thumbs.sqlite`, 400er als BLOB, 1600er als Dateien) |
 | `edits`, `edit_hash` | `read_edit` ohne den Schreiber, Edit-Hash (SHA-256 über kompaktes JSON) |
 | `presets`, `batch` | Lokale Presets (`PresetRow`, `PresetOrigin`), Batch-Apply und Rückgängig (N7) |
+| `lumen_dir` | Lumen-Ordner (N11): Zielprüfung `check_target`/`check_move_target` (im aktuellen Ordner oder Cache, Karte, Netz, nicht leer, fremder/neuerer Katalog, Schreibprobe) und Verschieben (`plan_move`, `copy_and_verify` mit SHA-256 und `integrity_check`, `finish_move`, `discard_move`, `delete_moved_parts_except`) |
 | `hooks`, `ids` | Interne Hook-Registries (`ImportHook`, `ActionHook`), Kennungen `ImageId`, `FolderId`, `JobId` … |
 
 **Schema.** `PRAGMA application_id` = `0x4C554D4E`. Migrationen
 `migrations/001_init.sql`, `migrations/002_presets.sql` (N7: Presets,
 Tombstones, Batch-Rückgängig) und `migrations/003_marketplace.sql` (N9: Autor,
 Veröffentlichungs- und Download-Zeit, Konto-Merkmal, höchstens ein
-heruntergeladenes Preset je Server-ID); `KNOWN_VERSION` 3.
+heruntergeladenes Preset je Server-ID) und `migrations/004_sharpness.sql` (N11:
+`images.sharp_verdict`, `sharp_version`, `sharp_size`, `sharp_mtime_ns`, `sharp_sha256`, `sharp_at` =
+Urteil des Schärfe-Checks samt Datei-Stand zur Messzeit); `KNOWN_VERSION` 4. Seit N11 öffnet
+`Catalog::open_with_mode(paths, OpenMode::MustExist, …)` nur einen vorhandenen Katalog und legt bei
+fehlendem Ordner nichts an (`OpenError::Missing`); `sharpness_candidates` (Leser) und `set_sharpness`
+(Schreiber, nur `sharp_*`) bedienen den Schärfe-Lauf der App.
 
 **Ablage.** `desktop/crates/lumen-catalog/src/`, `migrations/`.
 
@@ -353,6 +359,7 @@ Manifest-Schema: [`schemas/lumen-plugin.schema.json`](../../../schemas/lumen-plu
 | `catalog_batch` | `lumen-bench catalog-batch` (`batch_apply_1000_ms`, N7) |
 | `loupe` | Lupen-Gates (`prefetch_render_ms`, `zoom_tile_ms`, `zoom_tile_denoise_ms`, `sharpness_ms`, `sharpness_overlay_ms`) |
 | `export` | `export_ms`, `export_web_ms`, `export_bg_core_p95` |
+| `sharp_calib` | `lumen-bench sharpness-calib ORDNER [--labels]` (Kalibrierung Schwelle × `min_blocks`) und `sharp-batch DATEI` (Bericht `sharp_batch_ms_p50/p95`, `vmhwm_mb`, N11) |
 
 Die Grenzwerte stehen in den [Qualitätsanforderungen](10-qualitaetsanforderungen.md).
 
@@ -410,7 +417,9 @@ Abhängigkeit. `lumen-core` nutzen fast alle Module der App.
 | Startzustand | Eine Regel für Editor und Export: Katalog-Zeile > passende Begleitdatei > Standard | `start_state`, `default_state_for`, `StartHint` | `src/start_state.rs` |
 | I/O | Thread `lumen-io`: Ordner auflisten, Begleitdatei und YAML-Profile lesen/schreiben, der Reihe nach | `IoWorker`, `IoJob`, `IoResult` | `src/io_worker.rs` |
 | Autosave, Sitzung | Autosave in die Begleitdatei, Banner und Fehlertexte je Bild | — | `src/autosave.rs`, `src/session.rs` |
-| Lebenszyklus | Beenden, Grafikfehler, Neustart | — | `src/lifecycle.rs` |
+| Lebenszyklus | Beenden, Grafikfehler, Neustart (seit N11 auch nach dem Verschieben des Lumen-Ordners, `move_restart_env`) | — | `src/lifecycle.rs` |
+| Lumen-Ordner (N11) | Startmodus aus den Wurzeln (`start_mode`: `Open(CreateIfMissing\|MustExist)` oder `AwaitFolder`), Ordnerwahl für Onboarding/„nicht erreichbar“/Verschieben, Kurzläufer `lumen-dir-check`, `lumen-dir-move`, `lumen-dir-clean` | `StartMode`, `FolderPurpose`, `CatalogOpener` | `src/storage.rs`, `src/app.rs`, `src/catalog_bridge.rs` |
+| Schärfe-Lauf (N11) | Thread `lumen-sharp-batch`: ein Bild zugleich, `judge_file`, Pause unter Lupe/Vergleich/Export, Thread-Deckel aus `CpuBudget`; Rückfrage mit Dauer, Jobleiste | `SharpBatchPort`, `SharpBatch`, `SharpEvent` | `src/sharp_batch.rs`, `src/app/sharp.rs`, `src/ui/sharp_dialog.rs` |
 | Einstellungen, Texte | `settings.toml`; alle UI-Texte; Schriften; Thema | — | `src/settings.rs`, `src/strings.rs`, `src/fonts.rs`, `src/theme.rs` |
 
 #### Katalog-Brücke
@@ -431,7 +440,8 @@ Feste Blöcke, kein `PanelDesc`.
 |---|---|
 | `state`, `states`, `pages` | Zustand gegenüber dem Katalog (`handle` aus `logic()`); Kopf, Leer-, Lade-, Fehlerzustände; Seiten für Katalogfehler |
 | `grid`, `list`, `tile`, `tile_widgets`, `anchor`, `navigation` | Virtualisiertes Raster mit Roving-Fokus, Listenansicht, Kachel-Abzeichen, Scroll-Anker, Pfeiltasten-Navigation |
-| `filter_bar`, `sources`, `meta_controls`, `batch_bar`, `job_bar` | Filterleiste, Quellenleiste mit Ordnerbaum, Sterne/Label/Markierung, Stapelleiste, Jobleiste |
+| `filter_bar`, `sources`, `meta_controls`, `batch_bar`, `job_bar` | Filterleiste (seit N11 mit „Schärfe“), Quellenleiste mit Ordnerbaum, Sterne/Label/Markierung, Stapelleiste, Jobleiste (seit N11 mit „Schärfe 12/480“) |
+| `sharpness_mark` | Schärfe-Rahmen (zwei 2-px-Striche innen, über dem Label-Balken) und Haken/Kreuz an Kachel und Zeile (N11) |
 | `import_ui`, `card_dialog`, `remove` | Ordner-Import, Kamera-Import-Dialog, Entfernen aus dem Katalog |
 | `more_actions` | Slot „Weitere Aktionen“ für spätere Plugin-Bibliotheksaktionen (N7) |
 
@@ -439,7 +449,7 @@ Feste Blöcke, kein `PanelDesc`.
 
 | Modul | Verantwortung |
 |---|---|
-| `mod`, `ui`, `app` | Lupe als Vollbild-Dialog über der Bibliothek; Zeichnen; Verdrahtung `tick_loupe` in `logic()` |
+| `mod`, `ui`, `app` | Lupe als Bereich unter Menüleiste und Reitern (seit N11; vorher Vollbild-Dialog); Zeichnen; Verdrahtung `tick_loupe` in `logic()`; Menü unter der Lupe nach der Positivliste `MENU_UNDER_OVERLAY` |
 | `open`, `prep`, `prefetch` | Decode auf `lumen-loupe-open`, Upload auf `lumen-loupe-prep`, Vorab-Laden des Fensters {aktuell, Nachbar, anderer} |
 | `zoom` | Nativer 1:1-Zoom (ein Ausgabepixel = ein Bildschirmpixel) |
 | `sharpness` | Schärfe-Overlay für Lupe und Vergleich (`SharpnessView`) |
