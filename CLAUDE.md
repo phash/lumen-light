@@ -174,7 +174,10 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   `--delete` den Symlink durch die lokale Kopie. Ausserdem `--exclude .pindex --exclude .mcp.json
   --exclude .claude/settings.local.json`, sonst loescht `--delete` den pindex-Index von testbox.
   `~/work/lumen/tests-fixtures/raw-samples` auf testbox ist ein echtes Verzeichnis mit fremden Dateien
-  (nicht loeschen) — fuer Laeufe `~/work/lumen-n3` nehmen (dort Symlink).
+  (nicht loeschen) — fuer Laeufe `~/work/lumen-n9` nehmen (dort Symlink; N9–N11, aeltere Ordner `lumen-n3`/`-n6`).
+  Nach rsync die geaenderten Dateien `touch`en: rsync behaelt mtimes, cargo baute sonst alte Objekte weiter (N11).
+  Nie zwei Agenten zugleich im selben testbox-Ordner Code aendern und `make ci` laufen lassen: rsync/Testaenderungen
+  des einen landen im Lauf des anderen (N11, falsches Rot moeglich).
   **`mm-zweit` rsynct selbst** (`--delete`, ohne `tests-fixtures/raw-samples`-Exclude) nach `~/work/<basename>`:
   danach ist der Korpus-Symlink dort ein toter Link auf den CachyTop-Pfad -> nie waehrend eines Laufs im
   selben Ordner starten, danach `ln -sfn /srv/tbdata/archive/work/lumen-raw-samples
@@ -686,7 +689,9 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   repo_path`, lumen-gpu `tests/common/golden.rs`, lumen-core `tests/common/mod.rs` (`repo_root()`,
   `fixture_path()`). Laufzeit-Pfade nie direkt aus `env!("CARGO_MANIFEST_DIR")` bauen; `include_str!`
   (eingebettet) ist davon nicht betroffen.
-- **Windows-Check**: rsync, dann auf testbox `LUMEN_LIBOMP_DIR=... desktop/scripts/build-windows.sh`
+- **Windows-Check**: Tests, die Pfade in `settings.toml` schreiben, muessen sie TOML-maskieren (`\` -> `\\`, Helfer
+  `tests/common::toml_pfad`), sonst scheitern sie nur in der VM.
+  rsync, dann auf testbox `LUMEN_LIBOMP_DIR=... desktop/scripts/build-windows.sh`
   (cargo-xwin, clang-cl; baut Testbinaries von lumen-raw, lumen-gpu, lumen-core, lumen-sidecar, App `lumen`
   + `lumen-bench` + `lumen.exe` (Selbsttest im echten Fenster, `oem/selftest.ps1`), kopiert
   ganzen Korpus laut Manifest, Goldens, lumen-core-Beilagen, insta-Snapshots nach `share/repo/`), dann
