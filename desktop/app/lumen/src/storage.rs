@@ -125,6 +125,11 @@ pub fn setting_dir(roots: &StorageRoots) -> Option<PathBuf> {
 /// Dialog des Verschiebens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MoveView {
+    /// `lumen-dir-check` prueft das Ziel (`move-progress` mit
+    /// „Ziel wird geprüft …“ und Abbrechen): modal, damit waehrend der
+    /// Pruefung kein anderer Dialog und keine Lupe aufgeht (Final-Review
+    /// cross-1).
+    Checking,
     /// Jobs, Export oder Schreibauftraege laufen noch (`move-busy`).
     Busy,
     /// Abgelehnt oder gescheitert (`move-error`).

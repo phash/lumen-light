@@ -770,3 +770,112 @@ fn einstellungen_unlesbar_sperren_verschieben() {
     // Ein Schreiben ohne Datei ist kein Erfolg.
     assert!(m.app().settings_writer.flush_required().is_err());
 }
+
+/// Volumes, deren `scan` wartet, bis der Test das Tor oeffnet (haelt
+/// `lumen-dir-check` an).
+#[derive(Clone)]
+struct Tor(Arc<(Mutex<bool>, std::sync::Condvar)>);
+
+impl Tor {
+    fn neu() -> Tor {
+        Tor(Arc::new((Mutex::new(false), std::sync::Condvar::new())))
+    }
+    fn auf(&self) {
+        *self.0.0.lock().unwrap() = true;
+        self.0.1.notify_all();
+    }
+}
+
+impl lumen_catalog::VolumeSource for Tor {
+    fn scan(&mut self) -> Vec<lumen_catalog::VolumeInfo> {
+        let mut offen = self.0.0.lock().unwrap();
+        while !*offen {
+            offen = self.0.1.wait(offen).unwrap();
+        }
+        vec![lumen_catalog::VolumeInfo {
+            identity: "path:/".into(),
+            kind: lumen_catalog::VolumeKind::Fixed,
+            is_card: false,
+            case_insensitive: false,
+            label: None,
+            mount_path: PathBuf::from("/"),
+        }]
+    }
+    fn wait_change(&mut self, _timeout: Duration) -> bool {
+        false
+    }
+}
+
+/// Final-Review cross-1: waehrend `lumen-dir-check` das Ziel prueft, ist
+/// das Fenster modal („Ziel wird geprüft …“, keine anderen Dialoge, keine
+/// Lupe); Abbrechen verwirft das spaete Ergebnis.
+#[test]
+fn zielpruefung_ist_modal() {
+    let tor = Tor::neu();
+    let mut m = app_voll(
+        "move-pruefung-modal",
+        |b| wurzeln(&b.join("alt"), RootSource::Setting),
+        |datei, b| {
+            std::fs::write(
+                datei,
+                format!(
+                    "[onboarding]\ndone = true\n[storage]\ndir = {}\n",
+                    common::toml_pfad(&b.join("alt"))
+                ),
+            )
+            .unwrap();
+        },
+        Some(Box::new(tor.clone())),
+    );
+    m.oeffnen();
+    let ziel = m.basis.join("neu");
+    m.verschieben_nach(&ziel);
+    m.warte("Pruefung", |m| m.app().__folder_pick().checking);
+    m.h.step();
+    assert_eq!(m.app().__move_view(), Some(&MoveView::Checking));
+    assert!(m.app().dialog_open(), "modal waehrend der Pruefung");
+    assert_eq!(m.text(ids::MOVE_PROGRESS), strings::MOVE_CHECKING);
+    assert_eq!(strings::MOVE_CHECKING, "Ziel wird geprüft …");
+    // Ein zweites „Verschieben“ waehrend der Pruefung oeffnet nichts.
+    let dialoge = m.dialog_aufrufe();
+    m.app().dispatch(cmd::FILE_MOVE_LUMEN_FOLDER);
+    m.h.step();
+    assert_eq!(m.app().__move_view(), Some(&MoveView::Checking));
+    assert_eq!(m.dialog_aufrufe(), dialoge);
+    // Abbrechen: kein Dialog mehr, das spaete Ergebnis verfaellt.
+    m.klick(ids::MOVE_CANCEL);
+    assert!(m.app().__move_view().is_none());
+    assert!(!m.app().dialog_open());
+    tor.auf();
+    std::thread::sleep(Duration::from_millis(100));
+    for _ in 0..5 {
+        m.h.step();
+    }
+    assert!(!m.gibt(ids::MOVE_CONFIRM));
+    assert!(m.app().__move_view().is_none());
+    // Danach geht es normal weiter.
+    m.verschieben_nach(&ziel);
+    m.warte_id(ids::MOVE_CONFIRM);
+}
+
+/// Final-Review cross-1: waehrend des Kopierens (Katalog zu, danach
+/// Neustart) startet kein Export.
+#[test]
+fn kein_export_waehrend_des_kopierens() {
+    use lumen::export_worker::ExportItem;
+    let mut m = app("move-kein-export");
+    m.app().__hold_move_copy(true);
+    let ziel = m.basis.join("neu");
+    m.verschieben_nach(&ziel);
+    m.warte_id(ids::MOVE_CONFIRM);
+    m.klick(ids::MOVE_CONFIRM_YES);
+    m.warte_id(ids::MOVE_PROGRESS);
+    let opts = lumen_export::Preset::Full.options(lumen_export::Target::BesideOriginal);
+    let id = m
+        .app()
+        .start_export(vec![ExportItem::file(PathBuf::from("/x/a.NEF"))], opts);
+    assert_eq!(id, None);
+    assert!(m.export.0.lock().unwrap().started.is_empty());
+    m.klick(ids::MOVE_CANCEL);
+    m.warte("alter Katalog", |m| !m.opener.calls().is_empty());
+}

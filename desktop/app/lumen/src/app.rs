@@ -1897,6 +1897,8 @@ impl<R: Renderer> LumenApp<R> {
             || self.preset_dialog.is_some()
             || self.batch.dialog.is_some()
             || self.sharp.confirm.is_some()
+            || (self.folder_pick.checking
+                && self.folder_purpose == Some(crate::storage::FolderPurpose::Move))
     }
 
     /// Ebene fuer Tasten und Esc: ein Dialog liegt immer oben (auch ueber
@@ -3668,7 +3670,13 @@ impl<R: Renderer> LumenApp<R> {
                 self.library.phase(),
                 CatalogPhase::Failed(lumen_catalog::OpenError::Missing { .. })
             ),
-            P::Move => self.move_view.is_none() && self.move_run.is_none() && self.move_allowed(),
+            P::Move => {
+                matches!(
+                    self.move_view,
+                    None | Some(crate::storage::MoveView::Checking)
+                ) && self.move_run.is_none()
+                    && self.move_allowed()
+            }
         }
     }
 
@@ -3713,7 +3721,11 @@ impl<R: Renderer> LumenApp<R> {
         }
         if verschieben {
             self.folder_pick.checking = self.spawn_move_check(p);
-            if !self.folder_pick.checking {
+            if self.folder_pick.checking {
+                // Modaler Zustand „Ziel wird geprüft …“: waehrend der
+                // Pruefung oeffnet nichts anderes (Final-Review cross-1).
+                self.move_view = Some(crate::storage::MoveView::Checking);
+            } else {
                 self.folder_purpose = None;
             }
             return;
@@ -3866,10 +3878,18 @@ impl<R: Renderer> LumenApp<R> {
     /// Schritt 3, gleiche Grundlage wie `begin_quit_at`): Katalog-Jobs,
     /// Export (laufend, wartend, Veroeffentlichen), Schaerfe-Pruefung (N11
     /// Task 10) und Schreibauftraege.
+    /// Final-Review cross-1: dazu eine gestellte oder offene
+    /// Schaerfe-Rueckfrage, ein offener Export-Dialog sowie Lupe und
+    /// Vergleich (darunter gibt es keine Datei-Aktionen, T7).
     fn work_in_flight(&self) -> bool {
         self.library.jobs().next().is_some()
             || self.export.as_ref().is_some_and(|e| e.running())
             || self.sharp_running()
+            || self.sharp.request.is_some()
+            || self.sharp.confirm.is_some()
+            || self.export_request.is_some()
+            || self.loupe.is_some()
+            || self.compare.is_some()
             || !self.export_pending.is_empty()
             || self.publish_sent()
             || !self.upserts.is_empty()
@@ -3961,7 +3981,19 @@ impl<R: Renderer> LumenApp<R> {
         }
         self.folder_purpose = None;
         self.folder_pick = crate::storage::FolderPick::default();
-        if !self.move_allowed() || self.move_view.is_some() {
+        // Nur fuer die laufende Pruefung (`Checking`; abgebrochen = weg).
+        if self.move_view != Some(crate::storage::MoveView::Checking) {
+            return;
+        }
+        self.move_view = None;
+        if !self.move_allowed() {
+            return;
+        }
+        // Waehrend der Pruefung kam Arbeit dazu (z. B. die Antwort einer
+        // vorher gestellten Schaerfe-Anfrage): keine Rueckfrage darueber
+        // (Final-Review cross-1).
+        if self.work_in_flight() {
+            self.move_view = Some(crate::storage::MoveView::Busy);
             return;
         }
         self.move_view = Some(match result {
@@ -3979,6 +4011,14 @@ impl<R: Renderer> LumenApp<R> {
         use crate::storage::MoveView;
         use crate::ui::storage_move::MoveAction;
         match a {
+            MoveAction::Close | MoveAction::Cancel
+                if self.move_view == Some(MoveView::Checking) =>
+            {
+                // Pruefung verwerfen: ihr Ergebnis verfaellt (`on_move_check`).
+                self.move_view = None;
+                self.folder_purpose = None;
+                self.folder_pick = crate::storage::FolderPick::default();
+            }
             MoveAction::Close => {
                 if !matches!(self.move_view, Some(MoveView::Running { .. })) {
                     self.move_view = None;
@@ -6857,7 +6897,9 @@ impl<R: Renderer> LumenApp<R> {
         items: Vec<ExportItem>,
         opts: lumen_export::ExportOptions,
     ) -> Option<ExportJobId> {
-        if items.is_empty() {
+        // Waehrend des Verschiebens ist der Katalog zu, danach folgt der
+        // Neustart (Final-Review cross-1).
+        if items.is_empty() || self.move_run.is_some() {
             return None;
         }
         let now = self.clock.now();

@@ -1,7 +1,8 @@
 //! Dialoge zu „Lumen-Ordner verschieben …“ (N11 Task 5, Spec
 //! „Verschieben“): Rueckfrage mit Groesse und Neustart-Hinweis
 //! (`move-confirm`), Fortschritt mit Abbrechen (`move-progress`), Fehler
-//! (`move-error`), „bitte warten“ (`move-busy`) und nach dem Neustart der
+//! (`move-error`), „bitte warten“ (`move-busy`), waehrend der Zielpruefung
+//! „Ziel wird geprüft …“ (`move-progress`) und nach dem Neustart der
 //! einmalige Hinweis auf die alten Daten (`move-old-data`). Nur Zeichnen;
 //! die App fuehrt die Aktion aus.
 
@@ -72,6 +73,7 @@ pub fn show(ctx: &egui::Context, view: &MoveView) -> Option<MoveAction> {
     // Eigene Id je Dialogart: ein frisch gezeigter Dialog uebernimmt nicht
     // Groesse und Zustand des vorigen.
     let id = match view {
+        MoveView::Checking => "lumen-move-checking",
         MoveView::Busy => "lumen-move-busy",
         MoveView::Error(_) => "lumen-move-error",
         MoveView::Confirm { .. } => "lumen-move-confirm",
@@ -82,6 +84,13 @@ pub fn show(ctx: &egui::Context, view: &MoveView) -> Option<MoveAction> {
         .show(ctx, |ui| {
             ui.set_max_width(480.0);
             match view {
+                MoveView::Checking => body(ui, strings::MOVE_CHECKING, ids::MOVE_PROGRESS, |ui| {
+                    ui.label(RichText::new(strings::MOVE_CHECKING).color(theme::STONE_200));
+                    ui.add_space(12.0);
+                    if knopf(ui, strings::MOVE_CANCEL, ids::MOVE_CANCEL, true) {
+                        out = Some(MoveAction::Cancel);
+                    }
+                }),
                 MoveView::Busy => body(ui, strings::MOVE_BUSY, ids::MOVE_BUSY, |ui| {
                     ui.label(RichText::new(strings::MOVE_BUSY).color(theme::STONE_200));
                     ui.add_space(12.0);

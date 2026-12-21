@@ -143,7 +143,11 @@ impl<R: Renderer> LumenApp<R> {
     pub(super) fn tick_sharp(&mut self) {
         if let Some(a) = self.sharp.action.take() {
             let c = self.sharp.confirm.take();
+            // Ohne Katalog (z. B. waehrend des Verschiebens) gingen alle
+            // Messungen verloren: dann nicht starten (Final-Review cross-1).
             if let (SharpConfirmAction::Start, Some(c)) = (a, c)
+                && self.catalog.is_some()
+                && self.move_run.is_none()
                 && let Some(port) = self.sharp.port.as_deref()
                 && !port.running()
             {

@@ -692,3 +692,48 @@ fn lupe_ohne_rahmen() {
         0
     );
 }
+
+/// Final-Review cross-1: eine gestellte, noch unbeantwortete
+/// Schaerfe-Anfrage blockiert das Verschieben wie ein laufender Lauf (sonst
+/// kaeme die Rueckfrage spaeter ueber den Verschieben-Dialog bzw. mitten ins
+/// Kopieren).
+#[test]
+fn offene_schaerfe_anfrage_blockiert_verschieben() {
+    use common::fake_catalog::FakeCatalogOpener;
+    use lumen::storage::MoveView;
+    use lumen_sidecar::app_dirs::{RootSource, StorageRoots};
+    let tmp = common::TempDir::new("sharp-move-busy");
+    let basis = std::fs::canonicalize(tmp.path()).unwrap();
+    let datei = basis.join("settings.toml");
+    std::fs::write(&datei, "[onboarding]\ndone = true\n").unwrap();
+    let ordner = basis.join("Lumen");
+    let sharp = FakeSharp::default();
+    let sh = sharp.clone();
+    let mut l = bibliothek_mit(
+        3,
+        Aufbau {
+            deps: Box::new(move |d| {
+                d.sharp = Some(Box::new(sh));
+                d.settings_path = Some(datei);
+                d.catalog_opener = Some(FakeCatalogOpener::new(FakeCatalog::new()).boxed());
+                d.roots = Some(StorageRoots {
+                    data_dir: ordner.clone(),
+                    cache_dir: ordner.join("cache"),
+                    data_source: RootSource::Setting,
+                    cache_source: RootSource::Setting,
+                });
+            }),
+            ..Aufbau::default()
+        },
+    );
+    // Anfrage gestellt, Katalog antwortet (noch) nicht.
+    l.app().dispatch(cmd::LIBRARY_SHARPNESS_CHECK);
+    l.laufen(2);
+    assert_eq!(anfragen(&l.fake), 1);
+    assert!(!l.gibt(ids::SHARP_CONFIRM));
+    assert!(l.app().dispatch(cmd::FILE_MOVE_LUMEN_FOLDER).is_some());
+    l.laufen(1);
+    assert_eq!(l.a().__move_view(), Some(&MoveView::Busy));
+    assert!(l.gibt(ids::MOVE_BUSY));
+    drop(sharp);
+}

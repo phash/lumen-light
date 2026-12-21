@@ -552,6 +552,9 @@ ui_strings! {
     MOVE_VERIFYING = "Kopie wird geprüft …";
     MOVE_CANCEL = "Abbrechen";
     MOVE_CANCELLING = "Wird abgebrochen …";
+    /// Waehrend `lumen-dir-check` das Ziel des Verschiebens prueft
+    /// (Final-Review cross-1).
+    MOVE_CHECKING = "Ziel wird geprüft …";
     MOVE_BUSY =
         "Bitte erst laufende Importe, Exporte, Schärfe-Prüfungen und Speichervorgänge abwarten oder abbrechen.";
     MOVE_ERROR_TITLE = "Lumen-Ordner nicht verschoben";
