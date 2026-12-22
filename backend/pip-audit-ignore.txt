@@ -3,3 +3,4 @@
 # Ablaufdatum, z.B.:
 #   PYSEC-2026-0000  nicht erreichbar (Feature aus), bis 2027-01-31 pruefen
 # Leere Zeilen und Zeilen mit '#' werden ignoriert.
+GHSA-rr9w-vmjp-9cg9  Pillow ImageMath (CVE-2026-137940): Absturz bei Division/Modulo; Lumen nutzt ImageMath nicht, noch kein Patch; bis 2027-01-31 pruefen
