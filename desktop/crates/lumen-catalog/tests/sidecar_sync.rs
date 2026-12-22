@@ -712,6 +712,138 @@ fn eigenes_schreiben_kein_abgleich() {
     cat.shutdown();
 }
 
+/// JPEG-Decoder, der Phase 2 vor dem Lesen der Metadaten (und damit vor dem
+/// Lesen der Begleitdatei) anhaelt, bis das Tor offen ist.
+struct Tor(std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+impl lumen_raw::Decoder for Tor {
+    fn id(&self) -> &str {
+        "tor"
+    }
+    fn probe(&self, head: &[u8], ext: &str) -> lumen_raw::Claim {
+        lumen_raw::ImageDecoder.probe(head, ext)
+    }
+    fn embedded_preview(
+        &self,
+        src: &lumen_raw::RawSource,
+        min_long_edge: u32,
+    ) -> Result<Option<Vec<u8>>, lumen_raw::RawError> {
+        lumen_raw::ImageDecoder.embedded_preview(src, min_long_edge)
+    }
+    fn read_meta(
+        &self,
+        src: &lumen_raw::RawSource,
+        cx: &lumen_raw::TaskCx,
+    ) -> Result<lumen_raw::RawMeta, lumen_raw::RawError> {
+        let (offen, signal) = &*self.0;
+        let g = offen.lock().unwrap();
+        drop(signal.wait_timeout_while(g, WARTEN, |o| !*o).unwrap());
+        lumen_raw::ImageDecoder.read_meta(src, cx)
+    }
+    fn decode(
+        &self,
+        src: &lumen_raw::RawSource,
+        mode: lumen_raw::DecodeMode,
+        cx: &lumen_raw::TaskCx,
+        out: &mut dyn lumen_raw::ImageSink,
+    ) -> Result<lumen_raw::RawMeta, lumen_raw::RawError> {
+        lumen_raw::ImageDecoder.decode(src, mode, cx, out)
+    }
+}
+
+/// Bearbeitung waehrend des Imports: Phase 2 liest die eben von Lumen selbst
+/// geschriebene Begleitdatei. Kein Abgleich, kein Neuversuch (sonst schriebe
+/// die App dieselbe Datei noch einmal).
+#[test]
+fn eigenes_schreiben_waehrend_phase_2() {
+    let t = TempDir::new("sc-eigen-p2");
+    let root = t.0.join("fotos");
+    let foto = root.join("a.jpg");
+    datei(&foto, &jpeg());
+    let (cat, _fake, mut rest) = katalog(&t, Vec::new());
+    let tor = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let mut reg = lumen_raw::DecoderRegistry::empty();
+    reg.register(std::sync::Arc::new(Tor(tor.clone())), 0);
+    cat.__set_decoders(reg);
+    let job = cat.import_folder(root.clone());
+    warte_db(&cat, &mut rest, || {
+        wert::<i64>(&t.paths(), "SELECT count(*) FROM images") == 1
+    });
+    let id = id_von(&t.paths(), "a.jpg");
+    cat.upsert_edit(id, &stand(0.7), jetzt_ms(), None, 1);
+    cat.__writer_barrier();
+    let file = begleit(&foto, 0.7, "2020-01-01T00:00:00.000Z");
+    let bytes = lumen_sidecar::to_bytes(&file);
+    cat.own_writes().announce(
+        beside_path(&foto),
+        bytes.len() as u64,
+        sha(&bytes),
+        jetzt_ms(),
+    );
+    std::fs::write(beside_path(&foto), &bytes).unwrap();
+    // Der Import ist sicher noch nicht an der Begleitdatei vorbei.
+    assert_eq!(
+        wert::<i64>(
+            &t.paths(),
+            "SELECT count(*) FROM images WHERE meta_state = 'done'"
+        ),
+        0
+    );
+    *tor.0.lock().unwrap() = true;
+    tor.1.notify_all();
+    let (_, s) = job_ende(&cat, &mut rest, job);
+    assert_eq!(s.failed, 0, "{s:?}");
+    assert_eq!(
+        wert::<i64>(
+            &t.paths(),
+            "SELECT count(*) FROM images WHERE meta_state = 'done'"
+        ),
+        1
+    );
+    assert_eq!(pending_zahl(&t.paths()), 0, "kein Abgleich");
+    assert_eq!(zustand(&t.paths(), "a.jpg"), "none");
+    assert_eq!(signatur(&t.paths(), "a.jpg").2, None);
+    let (state, revision, _) = bearbeitung(&t.paths(), "a.jpg").unwrap();
+    assert_eq!((state, revision), (stand(0.7), 1));
+    ohne_fehler(&rest);
+    cat.shutdown();
+}
+
+/// Gegenstueck: Bild gleich nach dem Schreiben entfernt und neu importiert.
+/// Der Katalog hat keine Bearbeitung mehr, die eigene Datei bringt sie zurueck.
+#[test]
+fn eigenes_schreiben_neu_importiert_wird_uebernommen() {
+    let t = TempDir::new("sc-eigen-neu");
+    let root = t.0.join("fotos");
+    let foto = root.join("a.jpg");
+    datei(&foto, &jpeg());
+    let (cat, _fake, mut rest) = katalog(&t, Vec::new());
+    import(&cat, &mut rest, &root);
+    let id = id_von(&t.paths(), "a.jpg");
+    cat.upsert_edit(id, &stand(0.7), jetzt_ms(), None, 1);
+    cat.remove_images(vec![id], 2);
+    warte(&cat, &mut rest, |e| match e {
+        CatalogEvent::MetaDone { req: 2, .. } => Some(()),
+        _ => None,
+    });
+    assert_eq!(wert::<i64>(&t.paths(), "SELECT count(*) FROM images"), 0);
+    let file = begleit(&foto, 0.7, "2026-12-01T00:00:00.000Z");
+    let bytes = lumen_sidecar::to_bytes(&file);
+    cat.own_writes().announce(
+        beside_path(&foto),
+        bytes.len() as u64,
+        sha(&bytes),
+        jetzt_ms(),
+    );
+    std::fs::write(beside_path(&foto), &bytes).unwrap();
+    import(&cat, &mut rest, &root);
+    let (state, _, _) = bearbeitung(&t.paths(), "a.jpg").expect("Bearbeitung uebernommen");
+    assert_eq!(state, file.edit_state);
+    assert_eq!(zustand(&t.paths(), "a.jpg"), "ok");
+    ohne_fehler(&rest);
+    cat.shutdown();
+}
+
 #[test]
 fn pending_neuversuch_start() {
     let t = TempDir::new("sc-start");

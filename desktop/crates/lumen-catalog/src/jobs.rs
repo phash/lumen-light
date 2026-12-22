@@ -340,7 +340,7 @@ impl Jobs {
             writer,
             sink,
             hooks,
-            phase2: Arc::new(Phase2Ctx::new(data_dir.clone())),
+            phase2: Arc::new(Phase2Ctx::new(data_dir.clone(), Arc::clone(&own))),
             hold1: AtomicBool::new(false),
             hold2: AtomicBool::new(false),
             order: Mutex::new(Vec::new()),

@@ -34,6 +34,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::ids::ImageId;
 use crate::jobs::Jobs;
+use crate::own_writes::OwnWrites;
 use crate::writer::CatalogCmd;
 
 /// Ergebnis des Lesens einer Begleitdatei beim Import bzw. Abgleich.
@@ -180,18 +181,27 @@ pub fn index_fallback(data_dir: &Path) -> HashMap<PathBuf, PathBuf> {
 
 /// Phase 2: Begleitdatei eines Fotos lesen. Der Ausweichordner wird nur
 /// gelesen, wenn der Index einen Eintrag fuer das Foto hat (sonst kein
-/// zusaetzlicher Dateizugriff je Bild).
+/// zusaetzlicher Dateizugriff je Bild). Zweiter Wert: von Lumen selbst
+/// geschrieben (`OwnWrites`), siehe `apply_import`.
 pub(crate) fn read_for_import(
     photo: &Path,
     file_size: u64,
     data_dir: &Path,
     index: &HashMap<PathBuf, PathBuf>,
-) -> ImportSidecar {
+    own: &OwnWrites,
+) -> (ImportSidecar, bool) {
     let indexed = !index.is_empty()
         && (index.contains_key(photo)
             || std::fs::canonicalize(photo).is_ok_and(|c| index.contains_key(&c)));
     let loaded = lumen_sidecar::load(photo, indexed.then_some(data_dir));
-    classify(&loaded, file_size)
+    let own = is_own(photo, &loaded, data_dir, own, crate::writer::now_ms());
+    (classify(&loaded, file_size), own)
+}
+
+/// Ist die gelesene Datei ein angemeldetes eigenes Schreiben?
+fn is_own(photo: &Path, loaded: &Loaded, data_dir: &Path, own: &OwnWrites, now: i64) -> bool {
+    found_file(photo, loaded, data_dir)
+        .is_some_and(|(path, disk)| own.is_own(&path, disk.len, disk.sha256, now))
 }
 
 /// Stand der Datei, die `load` gefunden hat, und ihr Pfad (fuer
@@ -327,9 +337,7 @@ fn check(jobs: &Jobs, ids: Vec<ImageId>) {
     let mut out = Vec::with_capacity(targets.len());
     for t in targets {
         let loaded = lumen_sidecar::load(&t.photo, Some(jobs.data_dir.as_path()));
-        if let Some((path, disk)) = found_file(&t.photo, &loaded, &jobs.data_dir)
-            && jobs.own.is_own(&path, disk.len, disk.sha256, now)
-        {
+        if is_own(&t.photo, &loaded, &jobs.data_dir, &jobs.own, now) {
             continue;
         }
         out.push((t.id, classify(&loaded, t.size)));
@@ -527,6 +535,24 @@ pub(crate) fn apply(
             }
         },
     }
+}
+
+/// Begleitdatei aus Phase 2 anwenden. Eigenes Schreiben (`own`: Bearbeitung
+/// waehrend des Imports) ist keine Fremdaenderung und laesst das Bild
+/// unberuehrt, solange der Katalog die Bearbeitung hat. Hat er keine (Bild
+/// entfernt und gleich wieder importiert), wird die Datei uebernommen.
+pub(crate) fn apply_import(
+    conn: &Connection,
+    id: ImageId,
+    read: &ImportSidecar,
+    own: bool,
+    now: i64,
+    locked: &mut Vec<ImageId>,
+) -> rusqlite::Result<bool> {
+    if own && current(conn, id)?.is_some_and(|c| c.edit.is_some()) {
+        return Ok(false);
+    }
+    apply(conn, id, read, false, now, locked)
 }
 
 /// Urteil nach dem Hash anwenden, nur wenn die Bearbeitung noch vorlaeufig

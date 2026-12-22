@@ -174,7 +174,10 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   `--delete` den Symlink durch die lokale Kopie. Ausserdem `--exclude .pindex --exclude .mcp.json
   --exclude .claude/settings.local.json`, sonst loescht `--delete` den pindex-Index von testbox.
   `~/work/lumen/tests-fixtures/raw-samples` auf testbox ist ein echtes Verzeichnis mit fremden Dateien
-  (nicht loeschen) — fuer Laeufe `~/work/lumen-n3` nehmen (dort Symlink).
+  (nicht loeschen) — fuer Laeufe `~/work/lumen-n9` nehmen (dort Symlink; N9–N11, aeltere Ordner `lumen-n3`/`-n6`).
+  Nach rsync die geaenderten Dateien `touch`en: rsync behaelt mtimes, cargo baute sonst alte Objekte weiter (N11).
+  Nie zwei Agenten zugleich im selben testbox-Ordner Code aendern und `make ci` laufen lassen: rsync/Testaenderungen
+  des einen landen im Lauf des anderen (N11, falsches Rot moeglich).
   **`mm-zweit` rsynct selbst** (`--delete`, ohne `tests-fixtures/raw-samples`-Exclude) nach `~/work/<basename>`:
   danach ist der Korpus-Symlink dort ein toter Link auf den CachyTop-Pfad -> nie waehrend eines Laufs im
   selben Ordner starten, danach `ln -sfn /srv/tbdata/archive/work/lumen-raw-samples
@@ -686,7 +689,9 @@ Spec `docs/superpowers/specs/2026-11-27-desktop-native-rust-design.md`, Spike-Er
   repo_path`, lumen-gpu `tests/common/golden.rs`, lumen-core `tests/common/mod.rs` (`repo_root()`,
   `fixture_path()`). Laufzeit-Pfade nie direkt aus `env!("CARGO_MANIFEST_DIR")` bauen; `include_str!`
   (eingebettet) ist davon nicht betroffen.
-- **Windows-Check**: rsync, dann auf testbox `LUMEN_LIBOMP_DIR=... desktop/scripts/build-windows.sh`
+- **Windows-Check**: Tests, die Pfade in `settings.toml` schreiben, muessen sie TOML-maskieren (`\` -> `\\`, Helfer
+  `tests/common::toml_pfad`), sonst scheitern sie nur in der VM.
+  rsync, dann auf testbox `LUMEN_LIBOMP_DIR=... desktop/scripts/build-windows.sh`
   (cargo-xwin, clang-cl; baut Testbinaries von lumen-raw, lumen-gpu, lumen-core, lumen-sidecar, App `lumen`
   + `lumen-bench` + `lumen.exe` (Selbsttest im echten Fenster, `oem/selftest.ps1`), kopiert
   ganzen Korpus laut Manifest, Goldens, lumen-core-Beilagen, insta-Snapshots nach `share/repo/`), dann
@@ -903,9 +908,11 @@ die Playwright-E2E des Webs nicht.
     Offen bei Manuel: Handabnahme Windows (UAC „Für alle“ und abgelehnte UAC, Deinstallation „für alle“ als
     Standardbenutzer, „Lumen starten“ nicht erhoeht, auch nach UAC eines anderen Admin-Kontos, Exit 4/3 ohne Rechte,
     Lumen-Ordner auf `D:` waehlen und verschieben); Kalibrierung mit 20–40 eigenen markierten Bildern oder Bestaetigung
-    des Korpus (`SHARP_MIN_BLOCKS` 4 vorlaeufig); Review der erfundenen UI-Texte; Job-Hinweis unter der Lupe; drei
-    Zeit-Flakes `sidecar_sync::eigenes_schreiben_kein_abgleich`, `catalog_threads`, `thumb_render` (WARP) annehmen oder
-    beheben (Empfehlung: `sidecar_sync` vor dem Merge beheben).
+    des Korpus (`SHARP_MIN_BLOCKS` 4 vorlaeufig); Review der erfundenen UI-Texte; Job-Hinweis unter der Lupe; zwei
+    Zeit-Flakes `catalog_threads`, `thumb_render` (WARP) annehmen oder beheben. `sidecar_sync::
+    eigenes_schreiben_kein_abgleich` war ein Produktfehler (2026-12-22 behoben): Phase 2 (`store_meta`, auch der parallele
+    `lumen-import-resume`) wertete eine eben selbst geschriebene `.lumen` als Fremdaenderung, jetzt `apply_import`.
+    Weiter selten rot (2 von 1 492 auf b550): `import::abbruch_und_fortsetzen`, vermutlich derselbe parallele Resume.
   - **N10** Paketierung (AppImage, `.deb`, NSIS-Setup, PKGBUILD `lumen-bin`, `release.sh build|publish`), Onboarding,
     Update-Hinweis (Opt-in), Fenster-Icon, Download-Seite mit `.deb`: Umsetzung fertig 2026-12-20 (Plan Tasks 1–13),
     gemergt (#94), Publish offen. Release-Lauf auf testbox gruen (PARTIAL, Branch),
