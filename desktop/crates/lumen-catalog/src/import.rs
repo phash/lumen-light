@@ -40,6 +40,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::events::CatalogEvent;
 use crate::ids::{FolderId, ImageId, ImportId, JobId, VolumeId};
 use crate::jobs::{JobKind, JobProgress, JobSummary, Jobs, MetaItem, ThumbTask, under};
+use crate::own_writes::OwnWrites;
 use crate::query::ordner_pfad;
 use crate::sidecar_sync::{self, ImportSidecar, SidecarTask};
 use crate::thumbs::{THUMB_EDGE, ThumbResult, ThumbScope, encode_thumb, src_sig_stat};
@@ -82,16 +83,19 @@ pub(crate) struct Phase2Ctx {
     /// Ordnerinhalte fuer den XMP-Eigentuemer (A45), neu je Import bzw.
     /// Fortsetzen; `None` = nicht lesbar.
     dirs: Mutex<HashMap<PathBuf, Option<Arc<Vec<String>>>>>,
+    /// Angemeldete eigene Schreibvorgaenge (Bearbeitung waehrend des Imports).
+    own: Arc<OwnWrites>,
 }
 
 impl Phase2Ctx {
-    pub(crate) fn new(data_dir: PathBuf) -> Self {
+    pub(crate) fn new(data_dir: PathBuf, own: Arc<OwnWrites>) -> Self {
         Self {
             decoders: Mutex::new(Arc::new(DecoderRegistry::with_builtin())),
             meta: MetadataRegistry::with_builtin(),
             data_dir,
             fallback: Mutex::new(Arc::new(HashMap::new())),
             dirs: Mutex::new(HashMap::new()),
+            own,
         }
     }
 
@@ -138,15 +142,18 @@ impl Phase2Ctx {
     }
 
     /// `len` = Groesse des Fotos (`None`: nicht lesbar, keine Begleitdatei).
-    fn read_sidecar(&self, photo: &Path, len: Option<u64>) -> ImportSidecar {
+    /// Zweiter Wert: eigenes Schreiben (`sidecar_sync::apply_import`).
+    fn read_sidecar(&self, photo: &Path, len: Option<u64>) -> (ImportSidecar, bool) {
         let index = self
             .fallback
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         match len {
-            Some(len) => sidecar_sync::read_for_import(photo, len, &self.data_dir, &index),
-            None => ImportSidecar::None,
+            Some(len) => {
+                sidecar_sync::read_for_import(photo, len, &self.data_dir, &index, &self.own)
+            }
+            None => (ImportSidecar::None, false),
         }
     }
 }
@@ -172,6 +179,8 @@ pub(crate) struct MetaRow {
     pub plugin: Vec<(String, String)>,
     /// Gelesene Begleitdatei (Task 9).
     pub sidecar: ImportSidecar,
+    /// Die Begleitdatei hat Lumen eben selbst geschrieben.
+    pub sidecar_own: bool,
     /// Eingebettetes Vorschaubild 400 (Task 10).
     pub thumb: Option<ThumbResult>,
     /// Gelesene XMP-Datei (Task 19).
@@ -198,6 +207,7 @@ impl MetaRow {
             exposure_time: None,
             plugin: Vec::new(),
             sidecar: ImportSidecar::None,
+            sidecar_own: false,
             thumb: None,
             xmp: None,
         }
@@ -296,7 +306,7 @@ pub(crate) fn process_item(
     };
     let Some(format) = detect_format(src.head(), &src.ext()) else {
         let mut row = MetaRow::leer(item.id, "unknown");
-        row.sidecar = ctx.read_sidecar(&item.path, len);
+        (row.sidecar, row.sidecar_own) = ctx.read_sidecar(&item.path, len);
         row.xmp = ctx.read_xmp(&item.path);
         return MetaOutcome::Done(Box::new(row));
     };
@@ -334,7 +344,7 @@ pub(crate) fn process_item(
     }
     let thumb =
         sig.and_then(|sig| thumb_from_src(&decoders, item.id, &src, raw, sig, THUMB_EDGE, &cx));
-    let sidecar = ctx.read_sidecar(&item.path, len);
+    let (sidecar, sidecar_own) = ctx.read_sidecar(&item.path, len);
     let xmp = ctx.read_xmp(&item.path);
     MetaOutcome::Done(Box::new(MetaRow {
         id: item.id,
@@ -353,6 +363,7 @@ pub(crate) fn process_item(
         exposure_time: m.exposure_time,
         plugin,
         sidecar,
+        sidecar_own,
         thumb,
         xmp,
     }))
@@ -1399,7 +1410,7 @@ pub(crate) fn store_meta(
                         st.execute(params![m.id.0, k, v])?;
                     }
                 }
-                sidecar_sync::apply(&tx, m.id, &m.sidecar, false, now, locked)?;
+                sidecar_sync::apply_import(&tx, m.id, &m.sidecar, m.sidecar_own, now, locked)?;
                 // XMP beim Import: nur Felder mit Katalog-Standardwert; schon
                 // von Lumen geaenderte Bilder: letzte Aenderung gewinnt.
                 if let Some(x) = &m.xmp {
