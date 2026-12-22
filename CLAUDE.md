@@ -908,9 +908,11 @@ die Playwright-E2E des Webs nicht.
     Offen bei Manuel: Handabnahme Windows (UAC „Für alle“ und abgelehnte UAC, Deinstallation „für alle“ als
     Standardbenutzer, „Lumen starten“ nicht erhoeht, auch nach UAC eines anderen Admin-Kontos, Exit 4/3 ohne Rechte,
     Lumen-Ordner auf `D:` waehlen und verschieben); Kalibrierung mit 20–40 eigenen markierten Bildern oder Bestaetigung
-    des Korpus (`SHARP_MIN_BLOCKS` 4 vorlaeufig); Review der erfundenen UI-Texte; Job-Hinweis unter der Lupe; drei
-    Zeit-Flakes `sidecar_sync::eigenes_schreiben_kein_abgleich`, `catalog_threads`, `thumb_render` (WARP) annehmen oder
-    beheben (Empfehlung: `sidecar_sync` vor dem Merge beheben).
+    des Korpus (`SHARP_MIN_BLOCKS` 4 vorlaeufig); Review der erfundenen UI-Texte; Job-Hinweis unter der Lupe; zwei
+    Zeit-Flakes `catalog_threads`, `thumb_render` (WARP) annehmen oder beheben. `sidecar_sync::
+    eigenes_schreiben_kein_abgleich` war ein Produktfehler (2026-12-22 behoben): Phase 2 (`store_meta`, auch der parallele
+    `lumen-import-resume`) wertete eine eben selbst geschriebene `.lumen` als Fremdaenderung, jetzt `apply_import`.
+    Weiter selten rot (2 von 1 492 auf b550): `import::abbruch_und_fortsetzen`, vermutlich derselbe parallele Resume.
   - **N10** Paketierung (AppImage, `.deb`, NSIS-Setup, PKGBUILD `lumen-bin`, `release.sh build|publish`), Onboarding,
     Update-Hinweis (Opt-in), Fenster-Icon, Download-Seite mit `.deb`: Umsetzung fertig 2026-12-20 (Plan Tasks 1–13),
     gemergt (#94), Publish offen. Release-Lauf auf testbox gruen (PARTIAL, Branch),
